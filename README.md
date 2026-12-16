@@ -1,86 +1,83 @@
-# VINS-Fusion
+# VINS-Fusion · Jetson / ROS 2 Jazzy
 
-## ROS2 Jazzy version of VINS-Fusion Ubuntu 24.04
+基于 [cannnnxu 的 Jazzy 移植版](https://github.com/cannnnxu/VINS-Fusion-ROS2-jazzy/tree/7529ae191f30771eedc9047556278377d89084dd)，保留上游授权和原始说明。本分支用于 Ubuntu 24.04 单目 + IMU 地面验证。
 
-Code based in large part on [this repository](https://github.com/zinuok/VINS-Fusion-ROS2) by zinuok and [this repository](https://github.com/JanekDev/VINS-Fusion-ROS2-humble-arm) by JanekDev.
+已包含 C++17、`cv_bridge.hpp`、IMU `BEST_EFFORT`、初始化窗口、边缘化内存释放、退出清理和可选诊断。不需要再改源码或重复打补丁。
 
-**System:** Ubuntu 24.04 (Noble Numbat)
+## 1. 获取修补版
 
-**ROS Version:** ROS 2 Jazzy
+```bash
+mkdir -p "$HOME/vins_jetson_ws/src" &&
+git clone --branch codex/jetson-jazzy --single-branch \
+  https://github.com/TodayCG/VINS-Fusion-ROS2-jazzy.git \
+  "$HOME/vins_jetson_ws/src/VINS-Fusion-ROS2-jazzy"
+```
 
-**Repo:** [VINS-Fusion-ROS2-jazzy](https://github.com/cannnnxu/VINS-Fusion-ROS2-jazzy)
+## 2. 准备依赖
+
+```bash
+sudo apt update && sudo apt install -y \
+  build-essential cmake git python3-colcon-common-extensions \
+  libeigen3-dev libopencv-dev libgoogle-glog-dev libgflags-dev \
+  libsuitesparse-dev libatlas-base-dev libboost-filesystem-dev \
+  libboost-program-options-dev libboost-system-dev ros-jazzy-cv-bridge \
+  ros-jazzy-image-transport ros-jazzy-tf2-ros ros-jazzy-rmw-fastrtps-cpp
+```
+
+已有 Ceres 2.1.0 时跳过下面这段。非默认位置可用 `Ceres_DIR` 指向 `CeresConfig.cmake` 所在目录。
+
+```bash
+src="$HOME/vins_deps/src/ceres-solver-2.1.0"
+mkdir -p "$HOME/vins_deps/src" &&
+git clone --depth 1 --branch 2.1.0 https://github.com/ceres-solver/ceres-solver.git "$src" &&
+cmake -S "$src" -B "$src/build" -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$HOME/vins_deps/ceres-2.1.0" -DCMAKE_INSTALL_LIBDIR=lib \
+  -DCUDA=OFF -DSUITESPARSE=OFF -DCXSPARSE=OFF -DEIGENSPARSE=ON \
+  -DBUILD_TESTING=OFF -DBUILD_EXAMPLES=OFF -DBUILD_BENCHMARKS=OFF &&
+cmake --build "$src/build" --parallel 2 && cmake --install "$src/build"
+```
+
+## 3. 编译并检查
+
+新开 Bash 终端。仅编译 `camera_models` 和 `vins`。如果已有 `~/vins_cv_ws` 的 cv_bridge 覆盖层，脚本会自动加载它。
+
+```bash
+bash "$HOME/vins_jetson_ws/src/VINS-Fusion-ROS2-jazzy/jetson/build.bash"
+```
+
+## 4. 使用验证配置
+
+在相机、IMU、播放器和 VINS 的各个终端分别加载以下环境。脚本不修改系统默认配置，保留当前 ROS 域，所有进程应使用同一域。
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source "$HOME/vins_jetson_ws/src/VINS-Fusion-ROS2-jazzy/jetson/env.bash"
+```
+
+只在 VINS 终端继续执行：
+
+```bash
+if [[ -f "$HOME/vins_cv_ws/install/local_setup.bash" ]]; then
+  source "$HOME/vins_cv_ws/install/local_setup.bash"
+fi
+source "$HOME/vins_jetson_ws/install/local_setup.bash"
+ros2 pkg prefix vins
+ldd "$(ros2 pkg prefix vins)/lib/vins/vins_node" | grep -E 'cv_bridge|opencv|not found'
+# 确认依赖齐全、没有混用 OpenCV 版本，再用自己的标定和输出目录运行：
+# ros2 run vins vins_node /absolute/path/to/mono_imu.yaml
+```
+
+`env.bash` 使用 64 MiB Fast DDS 共享内存配置，打开 `VINS_HOLD_WEAK_DEPTH=1` 和 `VINS_REBUILD_GRAVITY=1`。不加载时这两个实验开关默认关闭。要复现实机诊断日志，在启动 VINS 前额外执行：
+
+```bash
+export VINS_STATE_LOG=1 VINS_COST_LOG=1 VINS_DEPTH_LOG=1 VINS_GRAVITY_LOG=1
+```
+
+诊断日志会增加开销和磁盘占用。`/path` 只显示最近一段轨迹，完整位置记录见 `vio.csv`。三次地面软件冷启动均成功，但最初几条消息仍有延迟，不能认定此前偶发的启动越界已根治。
+
+下方保留原项目的历史说明，不是本分支的安装步骤。
 
 ---
-
-## 1. Clone and Patch Code
-ROS 2 Jazzy uses `cv_bridge.hpp` instead of `.h`. We must patch the code immediately after cloning.
-
-```bash
-cd ~/jazzy_ws/src
-git clone https://github.com/cannnnxu/VINS-Fusion-ROS2-jazzy
-cd VINS-Fusion-ROS2-jazzy
-
-# Patch: Replace cv_bridge.h with cv_bridge.hpp in all files
-find . -type f -print0 | xargs -0 sed -i 's/cv_bridge\/cv_bridge.h/cv_bridge\/cv_bridge.hpp/g'
-
-# Return to workspace root
-cd ~/jazzy_ws
-```
-
-## 2. Install dependencies
-
-   ```bash
-    sudo apt update
-    sudo apt install ros-jazzy-cv-bridge ros-jazzy-image-transport
-    sudo apt-get install -y cmake libgoogle-glog-dev libatlas-base-dev libsuitesparse-dev \
-    libboost-python-dev libboost-dev libboost-filesystem-dev libboost-program-options-dev
-   ```
-## 3. Ceres Solver 2.1.0 (Manual Install)
-Crucial: Ubuntu 24.04 ships with Ceres 2.2.0, which removes LocalParameterization and breaks VINS. We must manually install version 2.1.0 and disable sparse suites to avoid conflicts with Anaconda or system libraries.
-```bash
-cd ~/Downloads
-wget http://ceres-solver.org/ceres-solver-2.1.0.tar.gz
-tar zxf ceres-solver-2.1.0.tar.gz
-cd ceres-solver-2.1.0
-mkdir build && cd build
-
-# Configure build (Disable CUDA and Sparse to ensure stability)
-cmake .. -DBUILD_TESTING=OFF -DBUILD_EXAMPLES=OFF -DCUDA=OFF -DSUITESPARSE=OFF -DCXSPARSE=OFF
-
-make -j$(nproc)
-sudo make install
-```
-
-## 4. Build 
-```bash
-cd ~/jazzy_ws
-source /opt/ros/jazzy/setup.bash
-colcon build --symlink-install
-source install/setup.bash
-```
-## 5. Prepare Data
-ROS 2 Jazzy does not support legacy .bag files natively (due to missing ROS 1 drivers). We use rosbags to convert them.
-```bash
-# Downloads
-./get_example_data.sh
-pip install rosbags --break-system-packages
-export PATH=$PATH:~/.local/bin
-rosbags-convert --src ./V1_02_medium.bag --dst ./data/V1_02_medium
-```
-
-## 6. Run VINS-Fusion
-```bash
-    source ~/jazzy_ws/install/setup.bash
-    ros2 launch vins vins_rviz.launch.xml
-    ros2 run vins vins_node ~/jazzy_ws/src/VINS-Fusion-ROS2-jazzy/config/euroc/euroc_mono_imu_config.yaml
-    (optional) ros2 run loop_fusion loop_fusion_node ~/jazzy_ws/src/VINS-Fusion-ROS2-jazzy/config/euroc/euroc_mono_imu_config.yaml 
-    ros2 bag play src/VINS-Fusion-ROS2-jazzy/data/V1_02_medium
-```
-
-
-
-
-============================================================================================================================================================================================================================
 
 # ORIGINAL README
 
