@@ -75,6 +75,17 @@ export VINS_STATE_LOG=1 VINS_COST_LOG=1 VINS_DEPTH_LOG=1 VINS_GRAVITY_LOG=1
 
 诊断日志会增加开销和磁盘占用。`/path` 只显示最近一段轨迹，完整位置记录见 `vio.csv`。三次地面软件冷启动均成功，但最初几条消息仍有延迟，不能认定此前偶发的启动越界已根治。
 
+## 5. 离线自检
+
+编译完成后执行。第一项使用默认的 Unix Makefiles 构建产物，直接检查重力计算，列出开关、输入扰动、重力误差、尺度误差。第二项检查静置判定逻辑。都不需要接入设备。
+
+```bash
+checks="$HOME/vins_jetson_ws/src/VINS-Fusion-ROS2-jazzy/jetson"
+bash "$checks/check_gravity.bash" && python3 -B -m unittest discover -s "$checks"
+```
+
+`check_stationary.py` 只读日志。用 `python3 "$checks/check_stationary.py" --help` 查看实时和回放两种检查方式。
+
 下方保留原项目的历史说明，不是本分支的安装步骤。
 
 ---
