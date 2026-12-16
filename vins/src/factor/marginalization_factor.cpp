@@ -14,7 +14,7 @@ void ResidualBlockInfo::Evaluate()
     residuals.resize(cost_function->num_residuals());
 
     std::vector<int> block_sizes = cost_function->parameter_block_sizes();
-    raw_jacobians = new double *[block_sizes.size()];
+    std::vector<double *> raw_jacobians(block_sizes.size());
     jacobians.resize(block_sizes.size());
 
     for (int i = 0; i < static_cast<int>(block_sizes.size()); i++)
@@ -23,7 +23,7 @@ void ResidualBlockInfo::Evaluate()
         raw_jacobians[i] = jacobians[i].data();
         //dim += block_sizes[i] == 7 ? 6 : block_sizes[i];
     }
-    cost_function->Evaluate(parameter_blocks.data(), residuals.data(), raw_jacobians);
+    cost_function->Evaluate(parameter_blocks.data(), residuals.data(), raw_jacobians.data());
 
     //std::vector<int> tmp_idx(block_sizes.size());
     //Eigen::MatrixXd tmp(dim, dim);
@@ -79,24 +79,15 @@ void ResidualBlockInfo::Evaluate()
 
 MarginalizationInfo::~MarginalizationInfo()
 {
-    //ROS_WARN("release marginlizationinfo");
-    
-    for (auto it = parameter_block_data.begin(); it != parameter_block_data.end(); ++it)
-    {
-        delete it->second;
-        it->second = nullptr;
-    }
-    
-    for (int i = 0; i < (int)factors.size(); i++)
-    {
+    for (auto &block : parameter_block_data)
+        delete[] block.second;
 
-        delete[] factors[i]->raw_jacobians;
-        factors[i]->raw_jacobians = nullptr;
-        
-        delete factors[i]->cost_function;
-        factors[i]->cost_function = nullptr;
-
-        factors[i] = nullptr;
+    for (auto *factor : factors)
+    {
+        // These costs belong to marginalization; the loss function is shared
+        // with Ceres. Deleting the block also frees its Eigen workspaces.
+        delete factor->cost_function;
+        delete factor;
     }
 }
 

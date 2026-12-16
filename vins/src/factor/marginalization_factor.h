@@ -38,7 +38,6 @@ struct ResidualBlockInfo
     std::vector<double *> parameter_blocks;
     std::vector<int> drop_set;
 
-    double **raw_jacobians;
     std::vector<Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>> jacobians;
     Eigen::VectorXd residuals;
 
@@ -61,6 +60,8 @@ class MarginalizationInfo
 {
   public:
     MarginalizationInfo(){valid = true;};
+    MarginalizationInfo(const MarginalizationInfo &) = delete;
+    MarginalizationInfo &operator=(const MarginalizationInfo &) = delete;
     ~MarginalizationInfo();
     int localSize(int size) const;
     int globalSize(int size) const;

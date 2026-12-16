@@ -16,6 +16,7 @@
 #include "../utility/utility.h"
 #include <rclcpp/rclcpp.hpp>
 #include <map>
+#include <memory>
 #include "../estimator/feature_manager.h"
 
 using namespace Eigen;
@@ -39,7 +40,7 @@ class ImageFrame
         double t;
         Matrix3d R;
         Vector3d T;
-        IntegrationBase *pre_integration;
+        std::unique_ptr<IntegrationBase> pre_integration;
         bool is_key_frame;
 };
 void solveGyroscopeBias(map<double, ImageFrame> &all_image_frame, Vector3d* Bgs);

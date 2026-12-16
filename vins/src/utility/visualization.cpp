@@ -34,7 +34,7 @@ size_t pub_counter = 0;
 void registerPub(rclcpp::Node::SharedPtr n)
 {
     pub_latest_odometry = n->create_publisher<nav_msgs::msg::Odometry>("imu_propagate", 1000);
-    pub_path = n->create_publisher<nav_msgs::msg::Path>("path", 1000);
+    pub_path = n->create_publisher<nav_msgs::msg::Path>("path", 1);
     pub_odometry = n->create_publisher<nav_msgs::msg::Odometry>("odometry", 1000);
     pub_point_cloud = n->create_publisher<sensor_msgs::msg::PointCloud>("point_cloud", 1000);
     pub_margin_cloud = n->create_publisher<sensor_msgs::msg::PointCloud>("margin_cloud", 1000);
@@ -48,6 +48,23 @@ void registerPub(rclcpp::Node::SharedPtr n)
 
     cameraposevisual.setScale(0.1);
     cameraposevisual.setLineWidth(0.01);
+}
+
+void unregisterPub()
+{
+    // Release the node references before process-wide DDS teardown.
+    pub_image_track.reset();
+    pub_extrinsic.reset();
+    pub_keyframe_point.reset();
+    pub_keyframe_pose.reset();
+    pub_camera_pose_visual.reset();
+    pub_camera_pose.reset();
+    pub_key_poses.reset();
+    pub_margin_cloud.reset();
+    pub_point_cloud.reset();
+    pub_odometry.reset();
+    pub_path.reset();
+    pub_latest_odometry.reset();
 }
 
 void pubLatestOdometry(const Eigen::Vector3d &P, const Eigen::Quaterniond &Q, const Eigen::Vector3d &V, double t)
@@ -132,6 +149,8 @@ void printStatistics(const Estimator &estimator, double t)
         ROS_INFO("td %f", estimator.td);
 }
 
+void vinsBeforePublish(double stamp);
+
 void pubOdometry(const Estimator &estimator, const std_msgs::msg::Header &header)
 {
     if (estimator.solver_flag == Estimator::SolverFlag::NON_LINEAR)
@@ -152,6 +171,7 @@ void pubOdometry(const Estimator &estimator, const std_msgs::msg::Header &header
         odometry.twist.twist.linear.x = estimator.Vs[WINDOW_SIZE].x();
         odometry.twist.twist.linear.y = estimator.Vs[WINDOW_SIZE].y();
         odometry.twist.twist.linear.z = estimator.Vs[WINDOW_SIZE].z();
+        vinsBeforePublish(header.stamp.sec + header.stamp.nanosec * 1e-9);
         pub_odometry->publish(odometry);
 
         geometry_msgs::msg::PoseStamped pose_stamped;
@@ -160,8 +180,12 @@ void pubOdometry(const Estimator &estimator, const std_msgs::msg::Header &header
         pose_stamped.pose = odometry.pose.pose;
         path.header = header;
         path.header.frame_id = "world";
+        // Bound RViz history only. The full trajectory is still saved below.
+        if (path.poses.size() >= 900)
+            path.poses.erase(path.poses.begin(), path.poses.begin() + 150);
         path.poses.push_back(pose_stamped);
-        pub_path->publish(path);
+        if (pub_path->get_subscription_count() > 0)
+            pub_path->publish(path);
 
         // write result to file
         ofstream foutC(VINS_RESULT_PATH, ios::app);
@@ -184,6 +208,7 @@ void pubOdometry(const Estimator &estimator, const std_msgs::msg::Header &header
         printf("time: %f, t: %f %f %f q: %f %f %f %f \n", header.stamp.sec + header.stamp.nanosec * (1e-9),
                                                           tmp_T.x(), tmp_T.y(), tmp_T.z(),
                                                           tmp_Q.w(), tmp_Q.x(), tmp_Q.y(), tmp_Q.z());
+        std::fflush(stdout);
     }
 }
 

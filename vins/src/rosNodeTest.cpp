@@ -11,10 +11,13 @@
 
 #include <stdio.h>
 #include <queue>
+#include <chrono>
+#include <cstdio>
 #include <map>
 #include <thread>
 #include <mutex>
 #include <rclcpp/rclcpp.hpp>
+#include <rcpputils/scope_exit.hpp>
 #include <cv_bridge/cv_bridge.hpp>
 #include <opencv2/opencv.hpp>
 #include "estimator/estimator.h"
@@ -25,17 +28,23 @@ Estimator estimator;
 
 queue<sensor_msgs::msg::Imu::ConstPtr> imu_buf;
 queue<sensor_msgs::msg::PointCloud::ConstPtr> feature_buf;
-queue<sensor_msgs::msg::Image::ConstPtr> img0_buf;
+// Arrival timestamps are diagnostic only. Do not rewrite image timestamps.
+using InputClock = std::chrono::steady_clock;
+struct InputFrame {
+    sensor_msgs::msg::Image::ConstPtr image;
+    InputClock::time_point arrival;
+};
+queue<InputFrame> img0_buf;
 queue<sensor_msgs::msg::Image::ConstPtr> img1_buf;
 std::mutex m_buf;
 
 // header: 1403715278
 void img0_callback(const sensor_msgs::msg::Image::SharedPtr img_msg)
 {
-    m_buf.lock();
+    const auto now = InputClock::now();
+    std::lock_guard<std::mutex> lock(m_buf);
     // std::cout << "Left : " << img_msg->header.stamp.sec << "." << img_msg->header.stamp.nanosec << endl;
-    img0_buf.push(img_msg);
-    m_buf.unlock();
+    img0_buf.push({img_msg, now});
 }
 
 void img1_callback(const sensor_msgs::msg::Image::SharedPtr img_msg)
@@ -73,7 +82,7 @@ cv::Mat getImageFromMsg(const sensor_msgs::msg::Image::ConstPtr &img_msg)
 // extract images with same timestamp from two topics
 void sync_process()
 {
-    while(1)
+    while (!estimator.stopping())
     {
         if(STEREO)
         {
@@ -83,7 +92,7 @@ void sync_process()
             m_buf.lock();
             if (!img0_buf.empty() && !img1_buf.empty())
             {
-                double time0 = img0_buf.front()->header.stamp.sec + img0_buf.front()->header.stamp.nanosec * (1e-9);
+                double time0 = img0_buf.front().image->header.stamp.sec + img0_buf.front().image->header.stamp.nanosec * (1e-9);
                 double time1 = img1_buf.front()->header.stamp.sec + img1_buf.front()->header.stamp.nanosec * (1e-9);
 
                 // 0.003s sync tolerance
@@ -99,15 +108,15 @@ void sync_process()
                 }
                 else
                 {
-                    time = img0_buf.front()->header.stamp.sec + img0_buf.front()->header.stamp.nanosec * (1e-9);
-                    header = img0_buf.front()->header;
-                    image0 = getImageFromMsg(img0_buf.front());
+                    time = img0_buf.front().image->header.stamp.sec + img0_buf.front().image->header.stamp.nanosec * (1e-9);
+                    header = img0_buf.front().image->header;
+                    image0 = getImageFromMsg(img0_buf.front().image);
                     img0_buf.pop();
                     image1 = getImageFromMsg(img1_buf.front());
                     img1_buf.pop();
                     //printf("find img0 and img1\n");
 
-                    // std::cout << std::fixed << img0_buf.front()->header.stamp.sec + img0_buf.front()->header.stamp.nanosec * (1e-9) << std::endl;
+                    // std::cout << std::fixed << img0_buf.front().image->header.stamp.sec + img0_buf.front().image->header.stamp.nanosec * (1e-9) << std::endl;
                     // assert(0);
                     
                 }
@@ -118,20 +127,34 @@ void sync_process()
         }
         else
         {
-            cv::Mat image;
-            std_msgs::msg::Header header;
-            double time = 0;
-            m_buf.lock();
-            if(!img0_buf.empty())
+            sensor_msgs::msg::Image::ConstPtr frame;
+            InputClock::time_point arrived;
+            size_t pending = 0;
             {
-                time = img0_buf.front()->header.stamp.sec + img0_buf.front()->header.stamp.nanosec * (1e-9);
-                header = img0_buf.front()->header;
-                image = getImageFromMsg(img0_buf.front());
-                img0_buf.pop();
+                std::lock_guard<std::mutex> lock(m_buf);
+                if (!img0_buf.empty()) {
+                    frame = img0_buf.front().image;
+                    arrived = img0_buf.front().arrival;
+                    img0_buf.pop();
+                    pending = img0_buf.size();
+                }
             }
-            m_buf.unlock();
-            if(!image.empty())
-                estimator.inputImage(time, image);
+            if (frame) {
+                using Ms = std::chrono::duration<double, std::milli>;
+                const auto begin = InputClock::now();
+                const double stamp = frame->header.stamp.sec + frame->header.stamp.nanosec * 1e-9;
+                const auto image = getImageFromMsg(frame);
+                const auto decoded = InputClock::now();
+                if (!image.empty()) estimator.inputImage(stamp, image);
+                const auto done = InputClock::now();
+                static auto previous = arrived;
+                const double interval = Ms(arrived - previous).count();
+                previous = arrived;
+                if (interval > 80 || Ms(done - arrived).count() > 80 || pending > 1)
+                    std::fprintf(stderr, "VINS_INPUT stamp=%.6f callback_gap=%.3f queue=%.3f convert=%.3f input=%.3f pending=%zu\n",
+                        stamp, interval, Ms(begin - arrived).count(), Ms(decoded - begin).count(),
+                        Ms(done - decoded).count(), pending);
+            }
         }
 
         std::chrono::milliseconds dura(2);
@@ -285,6 +308,12 @@ int main(int argc, char **argv)
     auto sub_cam_switch = n->create_subscription<std_msgs::msg::Bool>("/vins_cam_switch", rclcpp::QoS(rclcpp::KeepLast(100)), cam_switch_callback);
 
     std::thread sync_thread{sync_process};
+    RCPPUTILS_SCOPE_EXIT({
+        // Keep the node and subscriptions alive until both workers are done.
+        estimator.shutdown();
+        sync_thread.join();
+        unregisterPub();
+    });
     rclcpp::spin(n);
 
     return 0;

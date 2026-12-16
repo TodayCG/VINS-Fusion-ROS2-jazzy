@@ -10,6 +10,9 @@
  *******************************************************/
 
 #include "initial_alignment.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 void solveGyroscopeBias(map<double, ImageFrame> &all_image_frame, Vector3d* Bgs)
 {
@@ -77,8 +80,18 @@ void RefineGravity(map<double, ImageFrame> &all_image_frame, Vector3d &g, Vector
 
     map<double, ImageFrame>::iterator frame_i;
     map<double, ImageFrame>::iterator frame_j;
+    const char *reset = std::getenv("VINS_REBUILD_GRAVITY");
+    const bool rebuild = reset && std::strcmp(reset, "1") == 0;
+    const char *trace = std::getenv("VINS_GRAVITY_LOG");
+    const bool log_steps = trace && std::strcmp(trace, "1") == 0;
     for(int k = 0; k < 4; k++)
     {
+        // Both the residual and its tangent basis depend on the updated g0.
+        // Never add the new system to the previous, already scaled one.
+        if (rebuild) {
+            A.setZero();
+            b.setZero();
+        }
         MatrixXd lxly(3, 2);
         lxly = TangentBasis(g0);
         int i = 0;
@@ -127,6 +140,10 @@ void RefineGravity(map<double, ImageFrame> &all_image_frame, Vector3d &g, Vector
             x = A.ldlt().solve(b);
             VectorXd dg = x.segment<2>(n_state - 3);
             g0 = (g0 + lxly * dg).normalized() * G.norm();
+            if (log_steps)
+                std::fprintf(stderr, "VINS_GRAVITY stamp=%.9f rebuild=%d iter=%d step=%.12g scale=%.12g normal=%.12g gx=%.12g gy=%.12g gz=%.12g\n",
+                             all_image_frame.rbegin()->first, int(rebuild), k, dg.norm(),
+                             x(n_state - 1) / 100.0, A.norm(), g0.x(), g0.y(), g0.z());
             //double s = x(n_state - 1);
     }   
     g = g0;

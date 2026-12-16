@@ -9,6 +9,7 @@
 
 #pragma once
  
+#include <atomic>
 #include <thread>
 #include <mutex>
 #include <std_msgs/msg/header.h>
@@ -46,6 +47,9 @@ class Estimator
   public:
     Estimator();
     ~Estimator();
+    // Terminal stop, distinct from resetting the estimator for another run.
+    void shutdown();
+    bool stopping() const { return stopRequested.load(); }
     void setParameter();
 
     // interface
@@ -167,7 +171,7 @@ class Estimator
     vector<double *> last_marginalization_parameter_blocks;
 
     map<double, ImageFrame> all_image_frame;
-    IntegrationBase *tmp_pre_integration;
+    std::unique_ptr<IntegrationBase> tmp_pre_integration;
 
     Eigen::Vector3d initP;
     Eigen::Matrix3d initR;
@@ -178,4 +182,7 @@ class Estimator
 
     bool initFirstPoseFlag;
     bool initThreadFlag;
+
+  private:
+    std::atomic<bool> stopRequested{false};
 };

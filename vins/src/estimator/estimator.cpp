@@ -9,6 +9,269 @@
 
 #include "estimator.h"
 #include "../utility/visualization.h"
+#include <cmath>
+#include <iterator>
+#include <cstdio>
+#include <ctime>
+#include <cstdlib>
+#include <cstring>
+
+namespace {
+// Bench experiment: hold only inverse depths, never poses, on weak tracks.
+// Re-evaluate from scratch for every new problem. This threshold is in
+// nominal focal-length pixels, not a cutoff on estimated range or position.
+bool lowParallaxExperiment()
+{
+    static const bool enabled = [] {
+        const char *v = std::getenv("VINS_HOLD_WEAK_DEPTH");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return enabled && USE_IMU && !STEREO && !ESTIMATE_TD && !ESTIMATE_EXTRINSIC;
+}
+
+bool weakBearingChange(const FeaturePerId &id, const Matrix3d *rotations,
+                       const Matrix3d &camera_to_body)
+{
+    const auto &views = id.feature_per_frame;
+    if (views.size() < 2) return false;
+    const Matrix3d first = rotations[id.start_frame] * camera_to_body;
+    const Vector3d ray = first * views.front().point.normalized();
+    constexpr double pixel_threshold = 1.0;
+    const double limit = pixel_threshold / FOCAL_LENGTH;
+    for (size_t i = 1; i < views.size(); ++i) {
+        const Vector3d other = rotations[id.start_frame + i] *
+            (camera_to_body * views[i].point.normalized());
+        if (!((other - ray).squaredNorm() < limit * limit)) return false;
+    }
+    return true;
+}
+
+// All timestamps below belong to the same measurement thread. Wall time
+// includes preemption and blocked I/O; CPU time excludes both.
+struct PhaseClock {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point wall;
+    double cpu_ms;
+
+    static PhaseClock now() {
+        timespec t{};
+        const auto wall = Clock::now();
+        const bool valid = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) == 0;
+        return {wall, valid ? t.tv_sec * 1000.0 + t.tv_nsec / 1e6 : NAN};
+    }
+
+    double since(const PhaseClock &start) const {
+        return std::chrono::duration<double, std::milli>(wall - start.wall).count();
+    }
+};
+
+struct Measurements {
+    PhaseClock previous_pub{}, previous_done{}, dequeued{}, imu_ready{}, image{}, printed{},
+               solve{}, solved{}, logged{}, shifted{}, refreshed{}, prepared{};
+    bool valid = false;
+
+    void before_publish(double stamp) {
+        const auto current = PhaseClock::now();
+        const double gap = current.since(previous_pub);
+        if (valid && gap > 100.0) {
+            // Emit only after the current pose has been published (see finish).
+            std::snprintf(report, sizeof(report),
+                "VINS_PHASE stamp=%.6f gap=%.3f tail=%.3f feature=%.3f imu=%.3f "
+                "ingest=%.3f cout=%.3f prepare=%.3f solve=%.3f log=%.3f "
+                "slide=%.3f refresh=%.3f output=%.3f pose=%.3f cpu=%.3f\n",
+                stamp, gap, previous_done.since(previous_pub), dequeued.since(previous_done),
+                imu_ready.since(dequeued), image.since(imu_ready), printed.since(image),
+                solve.since(printed), solved.since(solve), logged.since(solved),
+                shifted.since(logged), refreshed.since(shifted), prepared.since(refreshed),
+                current.since(prepared), current.cpu_ms - previous_pub.cpu_ms);
+        }
+        previous_pub = current;
+        valid = true;
+    }
+
+    void finish() {
+        if (report[0]) {
+            std::fputs(report, stderr);
+            report[0] = 0;
+        }
+        previous_done = PhaseClock::now();
+    }
+    char report[512]{};
+};
+thread_local Measurements phases;
+
+// Opt-in bench diagnostics only. Snapshot the same nonlinear frame before
+// sliding; emit after publishing and unlocking, without retaining solver data.
+struct StateTrace {
+    const bool enabled = [] {
+        const char *value = std::getenv("VINS_STATE_LOG");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    Vector3d previous, predicted;
+    double initial_cost, final_cost, max_imu_s;
+    int termination, iterations, skipped, prior;
+    char line[1280]{};
+
+    void capture(double stamp, bool key, double span, const FeatureManager &fm,
+                 size_t rejected, const Vector3d &position, const Vector3d &velocity,
+                 const Vector3d &ba, const Vector3d &bg, int current) {
+        int used = 0, active = 0, invalid = 0;
+        std::vector<double> depths;
+        depths.reserve(fm.feature.size());
+        for (const auto &f : fm.feature) {
+            const int n = static_cast<int>(f.feature_per_frame.size());
+            if (n < 4) continue;
+            ++used;
+            if (f.start_frame + n - 1 != current) continue;
+            ++active;
+            if (!std::isfinite(f.estimated_depth) || f.estimated_depth <= 0) ++invalid;
+            else depths.push_back(f.estimated_depth);
+        }
+        std::sort(depths.begin(), depths.end());
+        const auto quantile = [&](size_t percent) {
+            return depths.empty() ? -1.0 : depths[(depths.size() - 1) * percent / 100];
+        };
+        const int length = std::snprintf(line, sizeof(line),
+            "VINS_STATE stamp=%.9f key=%d span_s=%.9g max_imu_s=%.9g skipped=%d prior=%d "
+            "tracked=%d new=%d long=%d used=%d active=%d invalid=%d rejected=%zu "
+            "parallax_px=%.9g d10_m=%.9g d50_m=%.9g d90_m=%.9g "
+            "cost0=%.10g cost1=%.10g term=%d iterations=%d "
+            "pred_mm=%.9g correction_mm=%.9g step_mm=%.9g speed=%.9g "
+            "bax=%.9g bay=%.9g baz=%.9g bgx=%.9g bgy=%.9g bgz=%.9g\n",
+            stamp, int(key), span, max_imu_s, skipped, prior,
+            fm.last_track_num, fm.new_feature_num, fm.long_track_num, used, active,
+            invalid, rejected, fm.last_average_parallax, quantile(10), quantile(50),
+            quantile(90), initial_cost, final_cost, termination, iterations,
+            (predicted - previous).norm() * 1000, (position - predicted).norm() * 1000,
+            (position - previous).norm() * 1000, velocity.norm(),
+            ba.x(), ba.y(), ba.z(), bg.x(), bg.y(), bg.z());
+        if (length < 0 || static_cast<size_t>(length) >= sizeof(line))
+            std::strcpy(line, "VINS_STATE_ERROR formatting\n");
+    }
+    void emit() {
+        if (!line[0]) return;
+        std::fputs(line, stderr);
+        line[0] = 0;
+    }
+};
+thread_local StateTrace state_trace;
+
+// Experimental logging only. Keep one frame of tracks by ID; a median alone
+// cannot distinguish replacing features from changing the same features.
+struct DepthTrace {
+    const bool enabled = [] {
+        const char *v = std::getenv("VINS_DEPTH_LOG");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    struct Track {
+        int length, anchor;
+        double before, triangulated = -1, solved = -1, shifted = -1;
+        bool rejected = false, retained = false;
+    };
+    std::map<int, Track> tracks;
+    double stamp = 0;
+    bool ready = false;
+
+    void begin(double time, const FeatureManager &fm, int current) {
+        tracks.clear();
+        stamp = time;
+        ready = false;
+        for (const auto &f : fm.feature) {
+            const int n = static_cast<int>(f.feature_per_frame.size());
+            if (n >= 2 && f.start_frame + n - 1 == current)
+                tracks.emplace(f.feature_id, Track{n, f.start_frame, f.estimated_depth});
+        }
+    }
+    void snapshot(const FeatureManager &fm, double Track::*field,
+                  const std::set<int> *outliers = nullptr) {
+        for (const auto &f : fm.feature) {
+            auto it = tracks.find(f.feature_id);
+            if (it == tracks.end()) continue;
+            Track &t = it->second;
+            t.*field = f.estimated_depth;
+            if (outliers) t.rejected = outliers->count(f.feature_id) != 0;
+            if (field == &Track::shifted) t.retained = true;
+        }
+        if (field == &Track::shifted) ready = true;
+    }
+    void emit() {
+        if (!ready) return;
+        ready = false;
+        char buf[256];
+        std::string line;
+        line.reserve(80 * tracks.size() + 100);
+        std::snprintf(buf, sizeof(buf), "VINS_DEPTH stamp=%.9f count=%zu", stamp, tracks.size());
+        line += buf;
+        for (const auto &entry : tracks) {
+            const Track &t = entry.second;
+            const int size = std::snprintf(buf, sizeof(buf),
+                " %d,%d,%d,%.9g,%.9g,%.9g,%d,%d,%.9g", entry.first, t.length, t.anchor,
+                t.before, t.triangulated, t.solved, int(t.rejected), int(t.retained), t.shifted);
+            if (size < 0 || static_cast<size_t>(size) >= sizeof(buf)) {
+                std::fputs("VINS_DEPTH_ERROR formatting\n", stderr);
+                return;
+            }
+            line += buf;
+        }
+        line += '\n';
+        std::fputs(line.c_str(), stderr);
+    }
+};
+thread_local DepthTrace depth_trace;
+
+
+// Optional bench-only decomposition. Evaluate the existing objective with its
+// loss functions, outside Solve(), before double2vector changes coordinates.
+struct CostBreakdown {
+    double prior = 0, imu = 0, visual = 0;
+    int failures = 0;
+
+    explicit CostBreakdown(const ceres::Problem &problem) {
+        std::vector<ceres::ResidualBlockId> ids;
+        problem.GetResidualBlocks(&ids);
+        for (const auto id : ids) {
+            const auto *factor = problem.GetCostFunctionForResidualBlock(id);
+            double value = 0;
+            if (!problem.EvaluateResidualBlock(id, true, &value, nullptr, nullptr) ||
+                !std::isfinite(value)) {
+                ++failures;
+                continue;
+            }
+            if (dynamic_cast<const MarginalizationFactor *>(factor)) prior += value;
+            else if (dynamic_cast<const IMUFactor *>(factor)) imu += value;
+            else if (dynamic_cast<const ProjectionTwoFrameOneCamFactor *>(factor) ||
+                     dynamic_cast<const ProjectionTwoFrameTwoCamFactor *>(factor) ||
+                     dynamic_cast<const ProjectionOneFrameTwoCamFactor *>(factor)) visual += value;
+            else ++failures; // Do not silently count unknown factors as visual.
+        }
+    }
+};
+
+struct CostTrace {
+    const bool enabled = [] {
+        const char *value = std::getenv("VINS_COST_LOG");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    char line[640]{};
+    void record(double stamp, const CostBreakdown &a, const CostBreakdown &b,
+                const ceres::Solver::Summary &summary) {
+        const int n = std::snprintf(line, sizeof(line),
+            "VINS_COST stamp=%.9f prior0=%.12g imu0=%.12g visual0=%.12g total0=%.12g "
+            "prior1=%.12g imu1=%.12g visual1=%.12g total1=%.12g failures=%d\n",
+            stamp, a.prior, a.imu, a.visual, summary.initial_cost,
+            b.prior, b.imu, b.visual, summary.final_cost, a.failures + b.failures);
+        if (n < 0 || static_cast<size_t>(n) >= sizeof(line))
+            std::strcpy(line, "VINS_COST_ERROR formatting\n");
+    }
+    void emit() {
+        if (line[0]) std::fputs(line, stderr);
+        line[0] = 0;
+    }
+};
+thread_local CostTrace cost_trace;
+} // namespace
+
+void vinsBeforePublish(double stamp) { phases.before_publish(stamp); }
 
 Estimator::Estimator(): f_manager{Rs}
 {
@@ -19,22 +282,27 @@ Estimator::Estimator(): f_manager{Rs}
 
 Estimator::~Estimator()
 {
-    if (MULTIPLE_THREAD)
-    {
+    shutdown();
+}
+
+void Estimator::shutdown()
+{
+    stopRequested.store(true);
+    if (processThread.joinable())
         processThread.join();
-        printf("join thread \n");
-    }
 }
 
 void Estimator::clearState()
 {
     mProcess.lock();
+    mBuf.lock();
     while(!accBuf.empty())
         accBuf.pop();
     while(!gyrBuf.empty())
         gyrBuf.pop();
     while(!featureBuf.empty())
         featureBuf.pop();
+    mBuf.unlock();
 
     prevTime = -1;
     curTime = 0;
@@ -77,11 +345,6 @@ void Estimator::clearState()
     initial_timestamp = 0;
     all_image_frame.clear();
 
-    if (tmp_pre_integration != nullptr)
-    {
-        delete tmp_pre_integration;
-        tmp_pre_integration = nullptr;
-    }
     if (last_marginalization_info != nullptr)
     {
         delete last_marginalization_info;
@@ -275,6 +538,7 @@ bool Estimator::getIMUInterval(double t0, double t1, vector<pair<double, Eigen::
 
 bool Estimator::IMUAvailable(double t)
 {
+    std::lock_guard<std::mutex> lock(mBuf);
     if(!accBuf.empty() && t <= accBuf.back().first)
         return true;
     else
@@ -283,20 +547,27 @@ bool Estimator::IMUAvailable(double t)
 
 void Estimator::processMeasurements()
 {
-    while (1)
+    while (!stopping())
     {
         // cout << "[processMeasurements]  loop - start" << endl;
 
         pair<double, map<int, vector<pair<int, Eigen::Matrix<double, 7, 1> > > > > feature;
         vector<pair<double, Eigen::Vector3d>> accVector, gyrVector;
-        if(!featureBuf.empty())
+        std::unique_lock<std::mutex> queue_lock(mBuf);
+        const bool ready = !featureBuf.empty();
+        if (ready) feature = featureBuf.front();
+        queue_lock.unlock();
+        if (ready)
         {
             // cout << "1" << endl;
-            feature = featureBuf.front();
+            phases.dequeued = PhaseClock::now();
             curTime = feature.first + td;
             // std::cout << "t0: " << std::fixed << curTime << std::endl;
             while(1)
             {
+                // No further IMU callbacks are guaranteed once spin returns.
+                if (stopping())
+                    return;
                 if ((!USE_IMU  || IMUAvailable(feature.first + td)))
                     break;
                 else
@@ -309,7 +580,12 @@ void Estimator::processMeasurements()
                 }
             }
             // cout << "2" << endl;
+            phases.imu_ready = PhaseClock::now();
             mBuf.lock();
+            if (featureBuf.empty() || featureBuf.front().first != feature.first) {
+                mBuf.unlock();
+                continue;
+            }
             if(USE_IMU)
             {
                 // cout << "2-1)" << endl;
@@ -355,6 +631,9 @@ void Estimator::processMeasurements()
             header.stamp.sec = sec_ts;
             header.stamp.nanosec = nsec_ts;
 
+            phases.prepared = PhaseClock::now();
+            if (solver_flag != NON_LINEAR)
+                phases.valid = false;
             pubOdometry(*this, header);
             // cout << "5-1" << endl;
             pubKeyPoses(*this, header);
@@ -368,6 +647,10 @@ void Estimator::processMeasurements()
             pubTF(*this, header);
             // cout << "5-6" << endl;
             mProcess.unlock();
+            if (state_trace.enabled) state_trace.emit();
+            if (cost_trace.enabled) cost_trace.emit();
+            if (depth_trace.enabled) depth_trace.emit();
+            phases.finish();
 
 
             // cout << "6" << endl;
@@ -431,7 +714,7 @@ void Estimator::processIMU(double t, double dt, const Vector3d &linear_accelerat
     if (frame_count != 0)
     {
         pre_integrations[frame_count]->push_back(dt, linear_acceleration, angular_velocity);
-        //if(solver_flag != NON_LINEAR)
+        if (tmp_pre_integration)
             tmp_pre_integration->push_back(dt, linear_acceleration, angular_velocity);
 
         dt_buf[frame_count].push_back(dt);
@@ -455,7 +738,9 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
 {
 
 
-    cout << std::fixed << header << endl;
+    phases.image = PhaseClock::now();
+    // The pose log already includes this image stamp.
+    phases.printed = PhaseClock::now();
 
     ROS_DEBUG("new image coming ------------------------------------------");
     ROS_DEBUG("Adding feature points %lu", image.size());
@@ -470,15 +755,41 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
         //printf("non-keyframe\n");
     }
 
+    // A prolonged run of non-keyframes keeps the older poses fixed and
+    // keeps extending one IMU edge until optimization skips it (>10 s).
+    // During online mono+IMU operation, roll the oldest pose out before
+    // combining another pair of edges beyond this experimental limit.
+    constexpr double kMaxMergedImuSeconds = 1.0;
+    if (solver_flag == NON_LINEAR && USE_IMU && !STEREO &&
+        frame_count == WINDOW_SIZE && marginalization_flag == MARGIN_SECOND_NEW)
+    {
+        const double merged_seconds = pre_integrations[frame_count - 1]->sum_dt +
+                                      pre_integrations[frame_count]->sum_dt;
+        if (merged_seconds >= kMaxMergedImuSeconds - 1e-8) // avoid rounding past 1 s
+        {
+            marginalization_flag = MARGIN_OLD;
+            if (state_trace.enabled)
+                std::fprintf(stderr, "VINS_WINDOW_ROLLOVER stamp=%.9f merged_s=%.9g\n",
+                             header, merged_seconds);
+        }
+    }
+
     ROS_DEBUG("%s", marginalization_flag ? "Non-keyframe" : "Keyframe");
     ROS_DEBUG("Solving %d", frame_count);
     ROS_DEBUG("number of feature: %d", f_manager.getFeatureCount());
     Headers[frame_count] = header;
 
-    ImageFrame imageframe(image, header);
-    imageframe.pre_integration = tmp_pre_integration;
-    all_image_frame.insert(make_pair(header, imageframe));
-    tmp_pre_integration = new IntegrationBase{acc_0, gyr_0, Bas[frame_count], Bgs[frame_count]};
+    // Only initialization consumes this separate history. The online solver
+    // uses pre_integrations[] and f_manager, including on non-keyframes.
+    if (solver_flag == INITIAL && USE_IMU)
+    {
+        auto frame = all_image_frame.try_emplace(header, image, header);
+        if (frame.second)
+        {
+            frame.first->second.pre_integration = std::move(tmp_pre_integration);
+            tmp_pre_integration.reset(new IntegrationBase{acc_0, gyr_0, Bas[frame_count], Bgs[frame_count]});
+        }
+    }
 
     if(ESTIMATE_EXTRINSIC == 2)
     {
@@ -521,7 +832,12 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                     ROS_INFO("Initialization finish!");
                 }
                 else
+                {
+                    // A stationary camera may stay in INITIAL for minutes. Keep
+                    // only the latest consecutive frames for the next attempt.
+                    marginalization_flag = MARGIN_OLD;
                     slideWindow();
+                }
             }
         }
 
@@ -586,15 +902,46 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
     {
         if(!USE_IMU)
             f_manager.initFramePoseByPnP(frame_count, Ps, Rs, tic, ric);
+        const bool log_depth = depth_trace.enabled && state_trace.enabled &&
+            USE_IMU && !STEREO && frame_count == WINDOW_SIZE;
+        if (log_depth) depth_trace.begin(header, f_manager, frame_count);
+        int weak_seeds = 0;
+        if (lowParallaxExperiment() && frame_count == WINDOW_SIZE) {
+            // Use the existing starting guess instead of triangulating on a
+            // noise-sized baseline. A seed is not a measured scene distance.
+            for (auto &track : f_manager.feature) {
+                if (track.estimated_depth <= 0 && weakBearingChange(track, Rs, ric[0])) {
+                    track.estimated_depth = INIT_DEPTH;
+                    ++weak_seeds;
+                }
+            }
+            if (log_depth)
+                std::fprintf(stderr, "VINS_WEAK_SEED stamp=%.9f seeds=%d\n", header, weak_seeds);
+        }
         f_manager.triangulate(frame_count, Ps, Rs, tic, ric);
+        if (log_depth) depth_trace.snapshot(f_manager, &DepthTrace::Track::triangulated);
 
         // optimization
+        if (state_trace.enabled && USE_IMU && frame_count == WINDOW_SIZE) {
+            state_trace.previous = Ps[frame_count - 1];
+            state_trace.predicted = Ps[frame_count];
+        }
+        phases.solve = PhaseClock::now();
         TicToc t_solve;
         optimization();
+        phases.solved = PhaseClock::now();
         ROS_INFO("solver costs: %f [ms]", t_solve.toc());
+        phases.logged = PhaseClock::now();
+
+        const auto post_start = std::chrono::steady_clock::now();
 
         set<int> removeIndex;
         outliersRejection(removeIndex);
+        if (state_trace.enabled && USE_IMU && frame_count == WINDOW_SIZE)
+            state_trace.capture(header, marginalization_flag == MARGIN_OLD,
+                header - Headers[0], f_manager, removeIndex.size(), Ps[frame_count],
+                Vs[frame_count], Bas[frame_count], Bgs[frame_count], frame_count);
+        if (log_depth) depth_trace.snapshot(f_manager, &DepthTrace::Track::solved, &removeIndex);
         f_manager.removeOutlier(removeIndex);
         if (! MULTIPLE_THREAD)
         {
@@ -614,7 +961,10 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
         }
 
         slideWindow();
+        const auto shifted = std::chrono::steady_clock::now();
+        phases.shifted = PhaseClock::now();
         f_manager.removeFailures();
+        if (log_depth) depth_trace.snapshot(f_manager, &DepthTrace::Track::shifted);
         // prepare output of VINS
         key_poses.clear();
         for (int i = 0; i <= WINDOW_SIZE; i++)
@@ -625,6 +975,12 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
         last_R0 = Rs[0];
         last_P0 = Ps[0];
         updateLatestStates();
+        const auto done = std::chrono::steady_clock::now();
+        phases.refreshed = PhaseClock::now();
+        using Milliseconds = std::chrono::duration<double, std::milli>;
+        if (Milliseconds(done - post_start).count() > 20.0)
+            ROS_WARN("slow post-solve stamp=%.6f through_slide_ms=%.3f refresh_ms=%.3f",
+                     header, Milliseconds(shifted - post_start).count(), Milliseconds(done - shifted).count());
     }  
 }
 
@@ -634,10 +990,16 @@ bool Estimator::initialStructure()
     //check imu observibility
     {
         map<double, ImageFrame>::iterator frame_it;
-        Vector3d sum_g;
+        if (all_image_frame.size() != static_cast<size_t>(WINDOW_SIZE + 1))
+            return false;
+        Vector3d sum_g = Vector3d::Zero();
         for (frame_it = all_image_frame.begin(), frame_it++; frame_it != all_image_frame.end(); frame_it++)
         {
+            if (!frame_it->second.pre_integration)
+                return false;
             double dt = frame_it->second.pre_integration->sum_dt;
+            if (!std::isfinite(dt) || dt <= 0.0)
+                return false;
             Vector3d tmp_g = frame_it->second.pre_integration->delta_v / dt;
             sum_g += tmp_g;
         }
@@ -653,11 +1015,11 @@ bool Estimator::initialStructure()
         }
         var = sqrt(var / ((int)all_image_frame.size() - 1));
         //ROS_WARN("IMU variation %f!", var);
-        if(var < 0.25)
-        {
-            ROS_INFO("IMU excitation not enouth!");
-            //return false;
-        }
+        if (!std::isfinite(var))
+            return false;
+        // Low excitation alone does not rule out usable visual parallax.
+        if (var < 0.25)
+            ROS_DEBUG("Low IMU excitation: %.4f", var);
     }
     // global sfm
     Quaterniond Q[frame_count + 1];
@@ -779,12 +1141,23 @@ bool Estimator::visualInitialAlign()
     TicToc t_g;
     VectorXd x;
     //solve scale
-    bool result = VisualIMUAlignment(all_image_frame, Bgs, g, x);
-    if(!result)
+    // Alignment modifies the bias and gravity even when it rejects the scale.
+    Vector3d trial_bg[WINDOW_SIZE + 1];
+    for (int i = 0; i <= WINDOW_SIZE; ++i)
+        trial_bg[i] = Bgs[i];
+    Vector3d trial_g = g;
+    bool result = VisualIMUAlignment(all_image_frame, trial_bg, trial_g, x);
+    if (!result || !trial_g.allFinite() || !trial_bg[0].allFinite() || !x.allFinite() ||
+        x.size() < 3 * (WINDOW_SIZE + 1) + 1 || x.tail<1>()(0) <= 0.0)
     {
+        for (auto it = std::next(all_image_frame.begin()); it != all_image_frame.end(); ++it)
+            it->second.pre_integration->repropagate(Vector3d::Zero(), Bgs[0]);
         ROS_DEBUG("solve g failed!");
         return false;
     }
+    g = trial_g;
+    for (int i = 0; i <= WINDOW_SIZE; ++i)
+        Bgs[i] = trial_bg[i];
 
     // change state
     for (int i = 0; i <= frame_count; i++)
@@ -1115,6 +1488,9 @@ void Estimator::optimization()
         }
     }
 
+    const bool hold_weak = lowParallaxExperiment() && solver_flag == NON_LINEAR &&
+                           frame_count == WINDOW_SIZE;
+    int held_depths = 0;
     int f_m_cnt = 0;
     int feature_index = -1;
     for (auto &it_per_id : f_manager.feature)
@@ -1159,7 +1535,14 @@ void Estimator::optimization()
             }
             f_m_cnt++;
         }
+        if (hold_weak && weakBearingChange(it_per_id, Rs, ric[0])) {
+            problem.SetParameterBlockConstant(para_Feature[feature_index]);
+            ++held_depths;
+        }
     }
+    if (hold_weak && depth_trace.enabled && state_trace.enabled)
+        std::fprintf(stderr, "VINS_WEAK_HOLD stamp=%.9f held=%d used=%d\n",
+                     Headers[frame_count], held_depths, feature_index + 1);
 
     ROS_DEBUG("visual measurement count: %d", f_m_cnt);
     //printf("prepare for ceres: %f \n", t_prepare.toc());
@@ -1187,7 +1570,29 @@ void Estimator::optimization()
         options.max_solver_time_in_seconds = SOLVER_TIME;
     TicToc t_solver;
     ceres::Solver::Summary summary;
-    ceres::Solve(options, &problem, &summary);
+    if (cost_trace.enabled && state_trace.enabled && USE_IMU &&
+        solver_flag == NON_LINEAR && frame_count == WINDOW_SIZE) {
+        const CostBreakdown before(problem);
+        ceres::Solve(options, &problem, &summary);
+        const CostBreakdown after(problem);
+        cost_trace.record(Headers[frame_count], before, after, summary);
+    } else {
+        ceres::Solve(options, &problem, &summary);
+    }
+    if (state_trace.enabled && USE_IMU && solver_flag == NON_LINEAR && frame_count == WINDOW_SIZE) {
+        state_trace.initial_cost = summary.initial_cost;
+        state_trace.final_cost = summary.final_cost;
+        state_trace.termination = static_cast<int>(summary.termination_type);
+        state_trace.iterations = static_cast<int>(summary.iterations.size());
+        state_trace.prior = last_marginalization_info && last_marginalization_info->valid;
+        state_trace.max_imu_s = 0;
+        state_trace.skipped = 0;
+        for (int j = 1; j <= frame_count; ++j) {
+            const double dt = pre_integrations[j]->sum_dt;
+            state_trace.max_imu_s = std::max(state_trace.max_imu_s, dt);
+            if (dt > 10.0) ++state_trace.skipped; // Match this solver's existing test.
+        }
+    }
     //cout << summary.BriefReport() << endl;
     ROS_DEBUG("Iterations : %d", static_cast<int>(summary.iterations.size()));
     //printf("solver costs: %f \n", t_solver.toc());
@@ -1397,6 +1802,11 @@ void Estimator::optimization()
 void Estimator::slideWindow()
 {
     TicToc t_margin;
+    if (solver_flag == NON_LINEAR && !all_image_frame.empty())
+    {
+        all_image_frame.clear();
+        tmp_pre_integration.reset();
+    }
     if (marginalization_flag == MARGIN_OLD)
     {
         double t_0 = Headers[0];
@@ -1441,14 +1851,8 @@ void Estimator::slideWindow()
                 angular_velocity_buf[WINDOW_SIZE].clear();
             }
 
-            if (true || solver_flag == INITIAL)
-            {
-                map<double, ImageFrame>::iterator it_0;
-                it_0 = all_image_frame.find(t_0);
-                delete it_0->second.pre_integration;
-                it_0->second.pre_integration = nullptr;
-                all_image_frame.erase(all_image_frame.begin(), it_0);
-            }
+            if (solver_flag == INITIAL)
+                all_image_frame.erase(all_image_frame.begin(), all_image_frame.upper_bound(t_0));
             slideWindowOld();
         }
     }
@@ -1468,11 +1872,20 @@ void Estimator::slideWindow()
                     Vector3d tmp_linear_acceleration = linear_acceleration_buf[frame_count][i];
                     Vector3d tmp_angular_velocity = angular_velocity_buf[frame_count][i];
 
-                    pre_integrations[frame_count - 1]->push_back(tmp_dt, tmp_linear_acceleration, tmp_angular_velocity);
-
-                    dt_buf[frame_count - 1].push_back(tmp_dt);
-                    linear_acceleration_buf[frame_count - 1].push_back(tmp_linear_acceleration);
-                    angular_velocity_buf[frame_count - 1].push_back(tmp_angular_velocity);
+                    // Only the newest slot is replayed when dropping a non-keyframe.
+                    // Slot WINDOW_SIZE-1 can only stay in place or shift left. After
+                    // initialization the solver needs its integrated state, not
+                    // another unbounded copy of every raw sample while stationary.
+                    auto *merged = pre_integrations[frame_count - 1];
+                    if (solver_flag == NON_LINEAR)
+                        merged->propagate(tmp_dt, tmp_linear_acceleration, tmp_angular_velocity);
+                    else
+                    {
+                        merged->push_back(tmp_dt, tmp_linear_acceleration, tmp_angular_velocity);
+                        dt_buf[frame_count - 1].push_back(tmp_dt);
+                        linear_acceleration_buf[frame_count - 1].push_back(tmp_linear_acceleration);
+                        angular_velocity_buf[frame_count - 1].push_back(tmp_angular_velocity);
+                    }
                 }
 
                 Vs[frame_count - 1] = Vs[frame_count];
