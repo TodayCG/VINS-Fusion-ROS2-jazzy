@@ -25,6 +25,18 @@ class StationaryTests(unittest.TestCase):
             with patch('check_stationary.time.time', return_value=now):
                 self.assertEqual(check(poses, 0.2, 5, 150, age_ms=150), expected)
 
+    def test_live_age_excludes_time_spent_computing_distances(self):
+        poses = read_poses(self.lines)
+        with patch('check_stationary.time.time', return_value=100.25) as clock:
+            def slow_distance(a, b):
+                clock.return_value = 100.5
+                return 0.0
+
+            with patch('check_stationary.math.dist', side_effect=slow_distance):
+                self.assertTrue(check(poses, 0.2, 5, 150, age_ms=150))
+            # A snapshot already stale on entry must still fail.
+            self.assertFalse(check(poses, 0.2, 5, 150, age_ms=150))
+
     def test_replay_uses_only_selected_time(self):
         poses = read_poses(self.lines + sample(100.3, 4))
         self.assertTrue(check(poses, 0.2, 5, 150, end=100.2))

@@ -42,6 +42,9 @@ def read_poses(lines):
 def check(poses, seconds, drift_mm, gap_ms, age_ms=None, end=None, radius_m=None):
     if not poses:
         raise ValueError('未完成初始化或没有位姿')
+    # Measure freshness at the log snapshot, before the O(n²) distance check.
+    if age_ms is not None:
+        snapshot_time = time.time()
     end = poses[-1][0] if end is None else end
     if poses[0][0] > end - seconds or poses[-1][0] < end:
         raise ValueError('静置窗口未被日志完整覆盖')
@@ -64,8 +67,8 @@ def check(poses, seconds, drift_mm, gap_ms, age_ms=None, end=None, radius_m=None
         ok = ok and peak <= radius_m
     if age_ms is not None:
         ages = [(solve - stamp) * 1000 for stamp, _, solve in window]
-        latest = (time.time() - window[-1][0]) * 1000
-        print(f'优化完成时年龄：中位 {statistics.median(ages):.1f} ms，最大 {max(ages):.1f} ms；最新位姿距现在 {latest:.1f} ms')
+        latest = (snapshot_time - window[-1][0]) * 1000
+        print(f'优化完成时年龄：中位 {statistics.median(ages):.1f} ms，最大 {max(ages):.1f} ms；读完日志时最新位姿年龄 {latest:.1f} ms')
         ok = ok and 0 <= min(ages) and max(ages) <= age_ms and 0 <= latest <= age_ms
     return ok
 

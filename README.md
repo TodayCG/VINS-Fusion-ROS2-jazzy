@@ -47,12 +47,24 @@ bash "$HOME/vins_jetson_ws/src/VINS-Fusion-ROS2-jazzy/jetson/build.bash"
 
 ## 4. 使用验证配置
 
-在相机、IMU、播放器和 VINS 的各个终端分别加载以下环境。脚本不修改系统默认配置，保留当前 ROS 域，所有进程应使用同一域。
+所有终端使用相同的 ROS 域。以下配置只影响当前终端随后启动的进程，不改系统默认值。MAVROS 沿用原通信配置。
+
+**相机、录包/回放、VINS**：
 
 ```bash
 source /opt/ros/jazzy/setup.bash
 source "$HOME/vins_jetson_ws/src/VINS-Fusion-ROS2-jazzy/jetson/env.bash"
 ```
+
+**状态查询、静态坐标变换、位姿转发**：每个新终端改用仅 UDP 配置，不要给图像链路加载它。
+
+```bash
+source /opt/ros/jazzy/setup.bash &&
+source "$HOME/vins_jetson_ws/src/VINS-Fusion-ROS2-jazzy/jetson/env_udp.bash" &&
+echo "$FASTDDS_DEFAULT_PROFILES_FILE"
+```
+
+预期路径以 `/jetson/fastdds_udp.xml` 结尾。若加载失败，不启动转发。切换配置不会改变已经运行的节点。
 
 只在 VINS 终端继续执行：
 
@@ -84,7 +96,7 @@ checks="$HOME/vins_jetson_ws/src/VINS-Fusion-ROS2-jazzy/jetson"
 bash "$checks/check_gravity.bash" && python3 -B -m unittest discover -s "$checks"
 ```
 
-`check_stationary.py` 只读日志。用 `python3 "$checks/check_stationary.py" --help` 查看实时和回放两种检查方式。
+`check_stationary.py` 只读日志。实时模式在读完日志时判断最新位姿年龄，不计入后续间距计算时间。用 `python3 "$checks/check_stationary.py" --help` 查看实时和回放两种检查方式。
 
 下方保留原项目的历史说明，不是本分支的安装步骤。
 
