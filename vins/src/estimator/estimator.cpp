@@ -9,6 +9,7 @@
 
 #include "estimator.h"
 #include "../initial/initial_parallax.h"
+#include "../initial/initial_depth.h"
 #include "../utility/visualization.h"
 #include <cmath>
 #include <iterator>
@@ -49,6 +50,16 @@ bool guardScale()
         return v && std::strcmp(v, "1") == 0;
     }();
     return enabled;
+}
+
+// Isolate the new initialization and IMU sampling path from existing profiles.
+bool metricGuard()
+{
+    static const bool enabled = [] {
+        const char *v = std::getenv("VINS_METRIC_GUARD");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return enabled && guardScale() && guardDepth();
 }
 
 // Separate opt-in: rejecting weak initialization pairs can change the
@@ -108,9 +119,8 @@ class DepthStepCost final : public ceres::SizedCostFunction<1, 1> {
 public:
     explicit DepthStepCost(double depth) : depth_(depth) {}
     bool Evaluate(double const *const *x, double *r, double **j) const override {
-        // Soft regularization only: a 0.5% inverse-depth change costs one
-        // residual unit. Larger steps are allowed when the images support it.
-        constexpr double relative_step = 0.005;
+        // A soft per-solve trust term, never a hard limit or a pose scale.
+        const double relative_step = metricGuard() ? 0.0025 : 0.005;
         r[0] = (x[0][0] * depth_ - 1.0) / relative_step;
         if (j && j[0]) j[0][0] = depth_ / relative_step;
         return true;
@@ -611,6 +621,7 @@ bool Estimator::getIMUInterval(double t0, double t1, vector<pair<double, Eigen::
     }
     // printf("get imu from %f %f\n", t0, t1);
     // printf("imu fornt time %f   imu end time %f\n", accBuf.front().first, accBuf.back().first);
+    if (metricGuard() && !(t1 > t0)) return false;
     if(t1 <= accBuf.back().first)
     {
         while (accBuf.front().first <= t0)
@@ -630,8 +641,19 @@ bool Estimator::getIMUInterval(double t0, double t1, vector<pair<double, Eigen::
             // std::cout << "2) gyr pop" << std::endl;
             gyrBuf.pop();
         }
-        accVector.push_back(accBuf.front());
-        gyrVector.push_back(gyrBuf.front());
+        // Keep the right-hand sample in the queues for the next interval.
+        // Integrate only to the image boundary, not with a future reading.
+        if (metricGuard() && accBuf.front().first > t1 && (!accVector.empty() || first_imu)) {
+            const double left = accVector.empty() ? t0 : accVector.back().first;
+            const auto &acc = accVector.empty() ? acc_0 : accVector.back().second;
+            const auto &gyr = gyrVector.empty() ? gyr_0 : gyrVector.back().second;
+            const double w = (t1 - left) / (accBuf.front().first - left);
+            accVector.emplace_back(t1, (acc + w * (accBuf.front().second - acc)).eval());
+            gyrVector.emplace_back(t1, (gyr + w * (gyrBuf.front().second - gyr)).eval());
+        } else {
+            accVector.push_back(accBuf.front());
+            gyrVector.push_back(gyrBuf.front());
+        }
     }
     else
     {
@@ -694,7 +716,19 @@ void Estimator::processMeasurements()
             if(USE_IMU)
             {
                 // cout << "2-1)" << endl;
-                getIMUInterval(prevTime, curTime, accVector, gyrVector);
+                if (!getIMUInterval(prevTime, curTime, accVector, gyrVector)) {
+                    featureBuf.pop();
+                    mBuf.unlock();
+                    if (guardScale()) {
+                        std::lock_guard<std::mutex> process(mProcess);
+                        std::lock_guard<std::mutex> propagate(mPropagate);
+                        scaleGuard.hold("source_time");
+                        allowPropagation = false;
+                        std::fprintf(stderr, "VINS_SCALE stamp=%.9f state=HOLD reason=%s\n",
+                                     feature.first, scaleGuard.reason());
+                    }
+                    continue;
+                }
                 // cout << "2-2)" << endl;
             }
 
@@ -1259,17 +1293,28 @@ bool Estimator::initialStructure()
         frame_it->second.R = R_pnp * RIC[0].transpose();
         frame_it->second.T = T_pnp;
     }
-    if (visualInitialAlign((T[frame_count] - T[l]).norm()))
-        return true;
-    else
+    double metric_scale;
+    if (!visualInitialAlign((T[frame_count] - T[l]).norm(), metric_scale))
     {
         ROS_INFO("misalign visual structure with IMU");
         return false;
     }
 
+    if (metricGuard()) {
+        // Use the SFM camera poses before gravity alignment and IMU lever-arm correction.
+        const int seeded = initial_depth::seed(f_manager.feature, sfm_tracked_points, Q, T,
+                                               frame_count + 1, metric_scale, kMinSceneDepth, INIT_DEPTH);
+        if (state_trace.enabled)
+            std::fprintf(stderr, "VINS_SEEDS sfm=%d fallback=%zu\n", seeded,
+                         f_manager.feature.size() - seeded);
+    } else {
+        f_manager.clearDepth();
+        f_manager.triangulate(frame_count, Ps, Rs, tic, ric);
+    }
+    return true;
 }
 
-bool Estimator::visualInitialAlign(double reference_span)
+bool Estimator::visualInitialAlign(double reference_span, double &metric_scale)
 {
     TicToc t_g;
     VectorXd x;
@@ -1343,9 +1388,7 @@ bool Estimator::visualInitialAlign(double reference_span)
     // ROS_DEBUG_STREAM("g0     " << g.transpose());
     // ROS_DEBUG_STREAM("my R0  " << Utility::R2ypr(Rs[0]).transpose()); 
 
-    f_manager.clearDepth();
-    f_manager.triangulate(frame_count, Ps, Rs, tic, ric);
-
+    metric_scale = s;
     return true;
 }
 

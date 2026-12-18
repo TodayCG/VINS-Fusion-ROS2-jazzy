@@ -5,7 +5,7 @@
 ## 这次改了什么
 
 - 视差太小时，先保留深度初值，不把它标成已测得的距离。参与优化的特征要有两次足够的视差，才允许更新深度。
-- 已有深度的特征在每轮优化时增加软约束（逆深度变化 0.5% 对应 1 个残差单位），避免深度突然缩小。这个约束不直接写入下一轮的边缘化先验。
+- 已有深度的特征在每轮优化时增加软约束（默认逆深度变化 0.5% 对应 1 个残差单位），避免深度突然缩小。这个约束不直接写入下一轮的边缘化先验。
 - 三角化得到的无效深度重新给初值；优化后非有限或不超过 10 cm 的深度，不进入后续边缘化。
 
 ## 单独试用
@@ -44,7 +44,7 @@ export VINS_GUARD_SCALE=1
 
 ```bash
 log="${run_dir:?请先设置本轮目录}/vins.log" &&
-grep -E '^VINS_(PARALLAX|SFM|BASELINE|SCALE) ' "$log" | tail -12 &&
+grep -E '^VINS_(PARALLAX|SFM|BASELINE|SEEDS|SCALE) ' "$log" | tail -12 &&
 grep '^VINS_SUPPORT ' "$log" | tail -1
 ```
 
@@ -68,6 +68,23 @@ grep '^VINS_SUPPORT ' "$log" | tail -1
 
 源时间不递增、相邻图像处理帧源时间间隔超过 200 ms、频率异常、输入统计非有限或求解结果不可用也会停发。`unsupported_config` 请核对单目 + IMU、固定外参和时间偏移、`VINS_HOLD_WEAK_DEPTH=1`、`VINS_GUARD_DEPTH=1`。
 
+### 多帧深度与 IMU 对时（实验版）
+
+只在上面的隔离回放环境试用，启动节点前执行：
+
+```bash
+unset VINS_GUARD_INIT_PARALLAX
+export VINS_GUARD_DEPTH=1 VINS_GUARD_SCALE=1 VINS_METRIC_GUARD=1
+```
+
+| 检查项 | 预期结果 |
+| --- | --- |
+| `VINS_SEEDS sfm=… fallback=…` | `sfm` 为沿用多帧三维点的数量。其余点从初值开始，不算已测深度 |
+| `VINS_SCALE` | 从 `WAIT` 到 `READY`；出现 `HOLD` 就停止本轮验收 |
+| 50 cm 往返 | 去、回各 45～55 cm，回点误差 ≤ 2 cm，静止最大间距 ≤ 20 mm，源时间最大间隔 ≤ 200 ms |
+
+初始化保留多帧算出的深度，不再只用前两帧重算。有前后采样时，按图像时刻插值加速度和角速度。已求解点的逆深度软约束改为 0.25% 对应 1 个残差单位；不缩放位姿，也不强制回零。`unset VINS_METRIC_GUARD` 后重启即可恢复原路径。
+
 ### 初始化检查（实验版）
 
 **额外视差检查默认关闭，仅做离线对照。** 在深度、输出保护都开启时，启动节点前可选：
@@ -86,7 +103,7 @@ export VINS_GUARD_INIT_PARALLAX=1
 bash jetson/check_gravity.bash --sfm
 ```
 
-预期：纯转动、仅一半匹配点明显移动时不通过视差检查，输出 `Rotation-compensated parallax PASS`。再剔除 2 个相机背后的点和 1 个视差不足的点。剩 10 个时继续，剩 9 个时重试；关闭保护时沿用原逻辑。最后输出 `SFM guard PASS`。
+预期：先输出 `SFM depth seeds and IMU boundaries PASS`、`Estimator construction PASS`。纯转动、仅一半匹配点明显移动时不通过视差检查，输出 `Rotation-compensated parallax PASS`。再剔除 2 个相机背后的点和 1 个视差不足的点。剩 10 个时继续，剩 9 个时重试；关闭保护时沿用原逻辑。最后输出 `SFM guard PASS`。
 
 ## 位姿输出与日志
 
@@ -154,7 +171,7 @@ python3 jetson/trace_depth_change.py "${run_dir:?请先设置本轮目录}/vins.
 
 ### 视差检查不能修复测距
 
-同一份三轮录包从 149.034 秒起播，取相同的静止区间。下表为水平去程 / 返程，单位 cm。第 2、3 轮卷尺确认 50 cm。
+同一份三轮录包从 149.034 秒起播，取相同的静止区间。下表为水平去程 / 返程，单位 cm。三轮均按现场确认的 50 cm 判断。
 
 | 轮次 | 旧回放 | 开启额外检查 | 新回放回点误差 |
 | --- | ---: | ---: | ---: |
