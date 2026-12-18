@@ -1,6 +1,7 @@
 // Two cameras one unit apart, looking along +Z. Exercise the compiled
 // triangulation and bundle adjustment, not a copy of the guard predicate.
 #include "initial/initial_sfm.h"
+#include "initial/initial_parallax.h"
 #include <cstdio>
 
 static bool check(int front, bool guard) {
@@ -30,7 +31,35 @@ static bool check(int front, bool guard) {
     return true;
 }
 
+static bool checkParallax() {
+    using namespace Eigen;
+    using initial_parallax::medianChange;
+    const Matrix3d extrinsic = AngleAxisd(1.1, Vector3d::UnitZ()).toRotationMatrix();
+    const Matrix3d body = AngleAxisd(0.18, Vector3d::UnitY()).toRotationMatrix();
+    std::vector<std::pair<Vector3d, Vector3d>> matches;
+    if (std::isfinite(medianChange(matches, body, extrinsic))) return false;
+    for (int i = 0; i < 24; ++i) {
+        const Vector3d ray((i % 6 - 2.5) / 10., (i / 6 - 1.5) / 10., 1.);
+        const Vector3d current = extrinsic.transpose() * body.transpose() * extrinsic * ray;
+        matches.emplace_back(ray, current / current.z());
+    }
+    // A large raw turn is not a useful translation. Half the tracks moving
+    // independently is still insufficient; require a strict majority.
+    if (!(medianChange(matches, Matrix3d::Identity(), extrinsic) * 460 > 30)) return false;
+    if (!(medianChange(matches, body, extrinsic) < 1e-12)) return false;
+    for (int i = 0; i < 12; ++i) matches[i].second.x() += 0.10;
+    if (!(medianChange(matches, body, extrinsic) < 1e-12)) return false;
+    matches[12].second.x() += 0.10;
+    if (!(medianChange(matches, body, extrinsic) * 460 > 10)) return false;
+    matches.back().first.setZero();
+    if (std::isfinite(medianChange(matches, body, extrinsic))) return false;
+    matches.back().first = Vector3d(NAN, 0., 1.);
+    return !std::isfinite(medianChange(matches, body, extrinsic));
+}
+
 int main() {
+    if (!checkParallax()) return 1;
+    std::puts("Rotation-compensated parallax PASS");
     if (!check(10, true) || !check(9, true) || !check(10, false)) return 1;
     std::puts("SFM guard PASS");
 }

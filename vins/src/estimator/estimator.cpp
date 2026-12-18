@@ -8,6 +8,7 @@
  *******************************************************/
 
 #include "estimator.h"
+#include "../initial/initial_parallax.h"
 #include "../utility/visualization.h"
 #include <cmath>
 #include <iterator>
@@ -48,6 +49,17 @@ bool guardScale()
         return v && std::strcmp(v, "1") == 0;
     }();
     return enabled;
+}
+
+// Separate opt-in: rejecting weak initialization pairs can change the
+// estimated scale even after the five-second startup screen succeeds.
+bool guardInitialParallax()
+{
+    static const bool enabled = [] {
+        const char *v = std::getenv("VINS_GUARD_INIT_PARALLAX");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return enabled && guardScale() && guardDepth();
 }
 
 // Match StateTrace's lower median and DepthTrace's retained IDs, even with
@@ -1355,7 +1367,26 @@ bool Estimator::relativePose(Matrix3d &relative_R, Vector3d &relative_T, int &l)
 
             }
             average_parallax = 1.0 * sum_parallax / int(corres.size());
-            if(average_parallax * 460 > 30 && m_estimator.solveRelativeRT(corres, relative_R, relative_T))
+            if (!(average_parallax * 460 > 30)) continue;
+            if (guardInitialParallax()) {
+                // delta_q[j] takes body bearings at j back to j-1. During
+                // mono initialization the window contains consecutive frames.
+                Matrix3d body = Matrix3d::Identity();
+                for (int j = i + 1; j <= WINDOW_SIZE; ++j) {
+                    if (!pre_integrations[j]) return false;
+                    const auto &q = pre_integrations[j]->delta_q;
+                    if (!q.coeffs().allFinite() || !(q.norm() > 0)) return false;
+                    body = (body * q.normalized().toRotationMatrix()).eval();
+                }
+                const double change = initial_parallax::medianChange(corres, body, ric[0]);
+                const bool enough = MIN_PARALLAX > 0 && change >= MIN_PARALLAX;
+                if (state_trace.enabled)
+                    std::fprintf(stderr, "VINS_PARALLAX stamp=%.9f ref=%d n=%zu raw_px=%.6g median_px=%.6g min_px=%.6g action=%s\n",
+                                 Headers[WINDOW_SIZE], i, corres.size(), average_parallax * FOCAL_LENGTH,
+                                 change * FOCAL_LENGTH, MIN_PARALLAX * FOCAL_LENGTH, enough ? "try" : "skip");
+                if (!enough) continue;
+            }
+            if (m_estimator.solveRelativeRT(corres, relative_R, relative_T))
             {
                 l = i;
                 ROS_DEBUG("average_parallax %f choose l %d and newest frame to triangulate the whole structure", average_parallax * 460, l);
