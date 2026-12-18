@@ -12,10 +12,10 @@ const std::set<int> replaced{10,11,12,13,14,15,16,17,18,19};
 ScaleGuard startup(double high = 1.3) {
     ScaleGuard g;
     for (int i = 0; i < 40; ++i) {
-        g.observe(i / 8., i < 20 ? .5 : high, 5, original);
+        g.observe(i / 8., i < 20 ? .5 : high, 5, original, 10);
         assert(g.state() == State::Wait);
     }
-    g.observe(5, 0, 5, original);
+    g.observe(5, 0, 5, original, 10);
     return g;
 }
 
@@ -24,37 +24,69 @@ void held(const ScaleGuard &g, const std::string &reason) {
 }
 
 int main() {
+    // Meter-scale constraints on the initial SFM reference pair, not on poses.
+    const double parallax = 10. / 460.;
+    assert(!ScaleGuard::usableBaseline(.000720144, .1, parallax));
+    assert(ScaleGuard::usableBaseline(.029839204, .1, parallax));
+    assert(ScaleGuard::usableBaseline(.1 * parallax, .1, parallax));
+    assert(!ScaleGuard::usableBaseline(.029, .1, 0));
+    assert(!ScaleGuard::usableBaseline(std::numeric_limits<double>::infinity(), .1, parallax));
+
     auto g = startup(1.5);
     held(g, "startup_bias");
-    g.observe(5.125, .01, 5, original);
+    g.observe(5.125, .01, 5, original, 10);
     held(g, "startup_bias");
     g = startup();
     assert(g.ready());
-    g.observe(5.125, .01, 0.1, replaced);
-    g.observe(5.25, .01, 1, original);
+    g.observe(5.125, .01, 0.1, replaced, 10);
+    g.observe(5.25, .01, 1, original, 10);
     assert(g.ready());
     for (int i = 43; i <= 45; ++i) {
         assert(g.ready());
-        g.observe(i / 8., .01, 1, replaced);
+        g.observe(i / 8., .01, 1, replaced, 10);
     }
     held(g, "track_loss");
     g = startup();
-    for (int i = 41; i <= 43; ++i) g.observe(i / 8., .1, .1, original);
+    for (int i = 41; i <= 43; ++i) g.observe(i / 8., .1, .1, original, 10);
     held(g, "shallow_depth");
     g = ScaleGuard{};
-    for (int i = 0; i <= 2; ++i) g.observe(i / 8., .1, -1, {});
+    for (int i = 0; i <= 2; ++i) g.observe(i / 8., .1, -1, {}, 0);
     held(g, "shallow_depth");
     for (double t : {4.5, 5., 5.201}) {
         g = startup();
-        g.observe(t, .1, 1, original);
+        g.observe(t, .1, 1, original, 10);
         held(g, "source_time");
     }
     g = startup();
-    g.observe(5.125, std::numeric_limits<double>::quiet_NaN(), 1, original);
+    g.observe(5.125, std::numeric_limits<double>::quiet_NaN(), 1, original, 10);
     held(g, "non_finite");
     g = ScaleGuard{};
-    for (int i = 0; i <= 256; ++i) g.observe(i / 1000., .1, 1, original);
+    for (int i = 0; i <= 256; ++i) g.observe(i / 1000., .1, 1, original, 10);
     held(g, "source_rate");
+    g = startup();
+    // Even with the same IDs, a high seed share must eventually block.
+    std::set<int> many;
+    for (int i = 0; i < 60; ++i) many.insert(i);
+    for (int i = 41; i <= 56; ++i) g.observe(i / 8., .1, 5, many, 20);
+    assert(g.ready()); // 1/3, including freely solved tracks at exactly 5 m
+    for (int i = 57; i <= 65; ++i) {
+        assert(g.ready());
+        g.observe(i / 8., .1, 2, many, 19); // not tied to the numerical seed
+    }
+    held(g, "weak_depth_support");
+    g = startup();
+    for (int i = 41; i <= 48; ++i) g.observe(i / 8., .1, 2, original, 9);
+    g.observe(49 / 8., .1, 2, original, 10);
+    assert(g.ready()); // recovery resets the duration
+    for (int i = 50; i <= 58; ++i) g.observe(i / 8., .1, 2, original, 9);
+    held(g, "weak_depth_support");
+    g = ScaleGuard{};
+    for (int i = 0; i <= 40; ++i) g.observe(i / 8., .1, 2, original, i < 39 ? 10 : 9);
+    assert(g.state() == State::Wait);
+    g.observe(41 / 8., .1, 2, original, 10);
+    assert(g.ready());
+    g.observe(42 / 8., .1, 2, original, 11);
+    held(g, "invalid_support");
     g = startup();
     g.hold("solver");
     g.hold("startup_bias");

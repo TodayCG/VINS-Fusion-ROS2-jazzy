@@ -70,10 +70,16 @@ struct ScaleFrame {
             depth = *mid;
         }
     }
-    std::set<int> retained(const FeatureManager &fm) const {
+    std::set<int> retained(const FeatureManager &fm, size_t &solved) const {
         std::set<int> ids;
-        for (const auto &f : fm.feature)
-            if (candidates.count(f.feature_id)) ids.insert(f.feature_id);
+        solved = 0;
+        for (const auto &f : fm.feature) {
+            if (!candidates.count(f.feature_id)) continue;
+            ids.insert(f.feature_id);
+            // optimization() restores flag 0 for constant, unsolved seeds.
+            if (f.solve_flag == 1 && std::isfinite(f.estimated_depth) &&
+                f.estimated_depth > kMinSceneDepth) ++solved;
+        }
         return ids;
     }
 };
@@ -1064,9 +1070,16 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
         phases.shifted = PhaseClock::now();
         f_manager.removeFailures();
         if (log_depth) depth_trace.snapshot(f_manager, &DepthTrace::Track::shifted);
-        if (screen)
+        if (screen) {
+            size_t solved = 0;
+            auto ids = scaleFrame.retained(f_manager, solved);
+            const size_t active = ids.size();
             scaleGuard.observe(header, Bas[frame_count].norm(), scaleFrame.depth,
-                               scaleFrame.retained(f_manager));
+                               std::move(ids), solved);
+            if (state_trace.enabled || scaleGuard.state() == ScaleGuard::State::Hold)
+                std::fprintf(stderr, "VINS_SUPPORT stamp=%.9f active=%zu solved=%zu\n",
+                             header, active, solved);
+        }
         // prepare output of VINS
         key_poses.clear();
         for (int i = 0; i <= WINDOW_SIZE; i++)
@@ -1228,7 +1241,7 @@ bool Estimator::initialStructure()
         frame_it->second.R = R_pnp * RIC[0].transpose();
         frame_it->second.T = T_pnp;
     }
-    if (visualInitialAlign())
+    if (visualInitialAlign((T[frame_count] - T[l]).norm()))
         return true;
     else
     {
@@ -1238,7 +1251,7 @@ bool Estimator::initialStructure()
 
 }
 
-bool Estimator::visualInitialAlign()
+bool Estimator::visualInitialAlign(double reference_span)
 {
     TicToc t_g;
     VectorXd x;
@@ -1249,8 +1262,16 @@ bool Estimator::visualInitialAlign()
         trial_bg[i] = Bgs[i];
     Vector3d trial_g = g;
     bool result = VisualIMUAlignment(all_image_frame, trial_bg, trial_g, x);
-    if (!result || !trial_g.allFinite() || !trial_bg[0].allFinite() || !x.allFinite() ||
-        x.size() < 3 * (WINDOW_SIZE + 1) + 1 || x.tail<1>()(0) <= 0.0)
+    bool valid = result && trial_g.allFinite() && trial_bg[0].allFinite() && x.allFinite() &&
+                 x.size() >= 3 * (WINDOW_SIZE + 1) + 1 && x.tail<1>()(0) > 0.0;
+    if (valid && guardScale() && guardDepth()) {
+        const double baseline = reference_span * x.tail<1>()(0);
+        valid = ScaleGuard::usableBaseline(baseline, kMinSceneDepth, MIN_PARALLAX);
+        if (!valid || state_trace.enabled)
+            std::fprintf(stderr, "VINS_BASELINE metres=%.9g min_m=%.9g action=%s\n",
+                         baseline, kMinSceneDepth * MIN_PARALLAX, valid ? "accept" : "retry");
+    }
+    if (!valid)
     {
         for (auto it = std::next(all_image_frame.begin()); it != all_image_frame.end(); ++it)
             it->second.pre_integration->repropagate(Vector3d::Zero(), Bgs[0]);
@@ -2044,7 +2065,7 @@ void Estimator::slideWindowOld()
         R1 = Rs[0] * ric[0];
         P0 = back_P0 + back_R0 * tic[0];
         P1 = Ps[0] + Rs[0] * tic[0];
-        f_manager.removeBackShiftDepth(R0, P0, R1, P1);
+        f_manager.removeBackShiftDepth(R0, P0, R1, P1, guardScale() && guardDepth());
         if (guardDepth()) {
             for (auto &track : f_manager.feature) {
                 if (track.solve_flag != 2 && !usableDepth(track.estimated_depth)) {

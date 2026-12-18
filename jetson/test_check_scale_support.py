@@ -13,7 +13,34 @@ def run(bias=0.15, replaced=()):
         yield f'VINS_DEPTH stamp={t} count=12 {tracks}'
 
 
+def supported(weak=()):
+    for line in run():
+        if line.startswith('VINS_STATE '):
+            stamp = line.split()[1]
+            i = round(10 * float(stamp[6:]))
+            yield f'VINS_SUPPORT {stamp} active=12 solved={9 if i in weak else 10}'
+            if i == 50:
+                yield 'VINS_SCALE stamp=5.0 state=READY reason=screen_passed'
+        yield line
+
+
 class SupportTests(unittest.TestCase):
+    def test_exact_depth_support(self):
+        self.assertEqual(screen(supported(range(20, 30)), require_support=True),
+                         (0.15, 12, None, None))
+        with self.assertRaisesRegex(ScaleHold, 'Weak depth'):
+            screen(supported(range(20, 31)), require_support=True)
+
+    def test_missing_or_inconsistent_support(self):
+        lines = list(supported())
+        for bad in [run(), lines[:1] + lines[2:], lines[:2] + lines[1:],
+                    [s for s in lines if 'state=READY' not in s],
+                    [s.replace('active=12', 'active=13') for s in lines],
+                    [s.replace('solved=10', 'solved=-1') for s in lines],
+                    [s.replace('VINS_SUPPORT stamp=0.0', 'VINS_SUPPORT stamp=0.1') for s in lines]]:
+            with self.assertRaises(ValueError):
+                screen(bad, require_support=True)
+
     def test_near_five_is_not_a_failure_by_itself(self):
         self.assertEqual(screen(run()), (0.15, 12, None, None))
 

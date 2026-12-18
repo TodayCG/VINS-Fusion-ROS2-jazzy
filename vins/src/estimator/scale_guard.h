@@ -26,9 +26,17 @@ public:
         reason_ = why;
     }
 
-    // Same source-time windows as jetson/check_scale_support.py. Depth is
+    // DCW2 bench sanity check: at the nearest accepted depth even a
+    // transverse shift should provide about one keyframe of parallax.
+    // A retry is preferable to using a near-zero positive alignment scale.
+    static bool usableBaseline(double metres, double nearest, double parallax) {
+        return std::isfinite(metres) && std::isfinite(parallax) && parallax > 0 &&
+               metres >= nearest * parallax;
+    }
+
+    // Depth is
     // measured before rejection; IDs must also survive the window slide.
-    void observe(double stamp, double bias, double depth, std::set<int> ids) {
+    void observe(double stamp, double bias, double depth, std::set<int> ids, size_t solved) {
         if (state_ == State::Hold) return;
         if (!std::isfinite(stamp) || !std::isfinite(bias) || !std::isfinite(depth))
             return hold("non_finite");
@@ -48,6 +56,14 @@ public:
             }
             if (sustained(low_, shared < 10, stamp)) return hold("track_loss");
         }
+        // High overlap alone can be supplied by a slowly changing set of
+        // unmeasured seeds. Count freely optimized depths, including those
+        // carried through a later stationary interval. No distance band test.
+        if (solved > ids.size()) return hold("invalid_support");
+        const bool weak = solved < 10 || solved * 3 < ids.size();
+        if (!weak) weak_since_.reset();
+        else if (!weak_since_) weak_since_ = stamp;
+        else if (stamp - *weak_since_ >= 1.0) return hold("weak_depth_support");
         // Bound storage even for a malformed stream of tiny positive steps.
         if (history_.size() >= 256) return hold("source_rate");
         history_.emplace_back(stamp, std::move(ids));
@@ -60,6 +76,7 @@ public:
         const size_t n = biases_.size();
         if ((biases_[(n - 1) / 2] + biases_[n / 2]) / 2.0 >= 1.0)
             return hold("startup_bias");
+        if (weak) return; // do not release startup in the grace interval
         state_ = State::Ready;
         reason_ = "screen_passed";
     }
@@ -72,7 +89,7 @@ private:
     }
     State state_ = State::Wait;
     const char *reason_ = "startup";
-    std::optional<double> low_, shallow_;
+    std::optional<double> low_, shallow_, weak_since_;
     double first_ = 0;
     std::vector<double> biases_;
     std::deque<std::pair<double, std::set<int>>> history_;

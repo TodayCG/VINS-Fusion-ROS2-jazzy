@@ -27,7 +27,7 @@ def retained_ids(line):
     return float(stamp[6:]), active
 
 
-def screen(lines):
+def screen(lines, *, require_support=False):
     # Only compare the two endpoint ID sets. A track can be absent in between.
     history = deque()
     biases = []
@@ -36,6 +36,8 @@ def screen(lines):
     minimum = math.inf
     low_since = first_loss = None
     shallow_since = first_shallow = None
+    support = weak_since = None
+    ready = False
     for line in lines:
         if line.startswith('VINS_SCALE ') and 'state=HOLD' in line:
             raise ScaleHold(line.strip())
@@ -47,7 +49,14 @@ def screen(lines):
             initialized = True
         if not initialized:
             continue
-        if line.startswith('VINS_STATE '):
+        if line.startswith('VINS_SCALE ') and 'state=READY' in line:
+            ready = True
+        if line.startswith('VINS_SUPPORT '):
+            if support is not None or pending is not None:
+                raise ValueError('unpaired depth support')
+            row = dict(pair.split('=', 1) for pair in line.split()[1:])
+            support = float(row['stamp']), int(row['active']), int(row['solved'])
+        elif line.startswith('VINS_STATE '):
             if pending is not None:
                 raise ValueError('missing depth trace')
             row = dict(pair.split('=', 1) for pair in line.split()[1:])
@@ -64,6 +73,21 @@ def screen(lines):
             stamp, ids = retained_ids(line)
             if stamp != pending or (last is not None and not 0 < stamp - last <= .2):
                 raise ValueError('unpaired trace or source gap outside (0, 200 ms]')
+            if support is not None:
+                source, active, solved = support
+                if stamp != source or active != len(ids) or not 0 <= solved <= active:
+                    raise ValueError('inconsistent depth support')
+                if solved >= 10 and 3 * solved >= active:
+                    weak_since = None
+                elif weak_since is None:
+                    weak_since = stamp
+                elif stamp - weak_since >= 1:
+                    raise ScaleHold(f'Weak depth support from +{weak_since - first:.2f} s')
+                support = None
+            elif require_support:
+                raise ValueError('missing VINS_SUPPORT; old logs cannot verify solved depths')
+            else:
+                weak_since = None
             pending = None
             last = stamp
             if depth > 0.1:
@@ -84,6 +108,8 @@ def screen(lines):
                 elif stamp - low_since >= .2 and first_loss is None:
                     first_loss = low_since - first
             history.append((stamp, ids))
+    if support is not None or (require_support and not ready):
+        raise ValueError('incomplete depth support or missing READY')
     if pending is not None or last is None or last - first < 5:
         raise ValueError('need at least 5 s of paired VINS_STATE and VINS_DEPTH')
     return median(biases), minimum, first_loss, first_shallow
@@ -92,10 +118,12 @@ def screen(lines):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('log', type=Path)
+    parser.add_argument('--require-support', action='store_true',
+                        help='require READY and exact per-frame solved counts (new bench logs)')
     args = parser.parse_args()
     try:
         with args.log.open(errors='replace') as stream:
-            bias, minimum, loss, shallow = screen(stream)
+            bias, minimum, loss, shallow = screen(stream, require_support=args.require_support)
     except ScaleHold as exc:
         print(f'HOLD: {exc}')
         return 1
