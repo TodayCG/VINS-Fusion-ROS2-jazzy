@@ -10,6 +10,9 @@
  *******************************************************/
 
 #include "initial_sfm.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
 
 GlobalSFM::GlobalSFM(){}
 
@@ -127,7 +130,8 @@ void GlobalSFM::triangulateTwoFrames(int frame0, Eigen::Matrix<double, 3, 4> &Po
 // relative_t[i][j]  j_t_ji  (j < i)
 bool GlobalSFM::construct(int frame_num, Quaterniond* q, Vector3d* T, int l,
 			  const Matrix3d relative_R, const Vector3d relative_T,
-			  vector<SFMFeature> &sfm_f, map<int, Vector3d> &sfm_tracked_points)
+			  vector<SFMFeature> &sfm_f, map<int, Vector3d> &sfm_tracked_points,
+			  bool guard_geometry)
 {
 	feature_num = sfm_f.size();
 	//cout << "set 0 and " << l << " as known " << endl;
@@ -240,6 +244,48 @@ bool GlobalSFM::construct(int frame_num, Quaterniond* q, Vector3d* T, int l,
 		cout << "solvePnP  t" << " i " << i <<"  " << t_tmp.x() <<"  "<< t_tmp.y() <<"  "<< t_tmp.z() << endl;
 	}
 */
+	// The intermediate q/T entries are not populated until after BA. Use the
+	// world-to-camera poses from PnP here, before building any residuals.
+	if (guard_geometry)
+	{
+		vector<int> support(frame_num, 0);
+		int removed = 0;
+		for (auto &feature : sfm_f)
+		{
+			if (!feature.state) continue;
+			const Vector3d p = Eigen::Map<const Vector3d>(feature.position);
+			Vector3d first_ray = Vector3d::Zero();
+			bool separated = false;
+			// Same two nominal pixels as the DCW2 online depth guard. Compare
+			// rays in a common frame so pure rotation cannot supply parallax.
+			constexpr double min_angle = 2.0 / 460.0;
+			for (const auto &view : feature.observation)
+			{
+				const int k = view.first;
+				const Vector3d camera = c_Rotation[k] * p + c_Translation[k];
+				if (!camera.allFinite() || camera.z() <= 0)
+				{
+					feature.state = false;
+					break;
+				}
+				const Vector3d ray = c_Rotation[k].transpose() * camera.normalized();
+				if (k == feature.observation.front().first) first_ray = ray;
+				else if ((ray - first_ray).squaredNorm() >= min_angle * min_angle) separated = true;
+			}
+			if (!feature.state || !separated)
+			{
+				feature.state = false;
+				++removed;
+				continue;
+			}
+			for (const auto &view : feature.observation) ++support[view.first];
+		}
+		// Keep the same minimum number of correspondences as solveFrameByPnP.
+		const int weakest = *std::min_element(support.begin(), support.end());
+		std::fprintf(stderr, "VINS_SFM removed=%d min_support=%d action=%s\n",
+		             removed, weakest, weakest < 10 ? "retry" : "solve");
+		if (weakest < 10) return false;
+	}
 	//full BA
 	ceres::Problem problem;
 	ceres::LocalParameterization* local_parameterization = new ceres::QuaternionParameterization();
@@ -288,7 +334,21 @@ bool GlobalSFM::construct(int frame_num, Quaterniond* q, Vector3d* T, int l,
 	options.max_solver_time_in_seconds = 0.2;
 	ceres::Solver::Summary summary;
 	ceres::Solve(options, &problem, &summary);
-	//std::cout << summary.BriefReport() << "\n";
+	if (guard_geometry)
+	{
+		// A later successful step may hide a failed factorization in the final
+		// termination status. Do not commit that window to IMU alignment.
+		int invalid = 0;
+		for (const auto &step : summary.iterations)
+			if (!step.step_is_valid) ++invalid;
+		if (invalid || !summary.IsSolutionUsable() || !std::isfinite(summary.final_cost) ||
+		    summary.final_cost < 0)
+		{
+			std::fprintf(stderr, "VINS_SFM invalid_steps=%d cost=%.9g action=retry\n",
+			             invalid, summary.final_cost);
+			return false;
+		}
+	}
 	if (summary.termination_type == ceres::CONVERGENCE || summary.final_cost < 5e-03)
 	{
 		//cout << "vision only BA converge" << endl;

@@ -9,7 +9,7 @@ if [[ -f "$HOME/vins_cv_ws/install/local_setup.bash" ]]; then
 fi
 source "$ws/install/local_setup.bash"
 cd "$ws/build/vins"
-python3 - "$here" <<'PY'
+python3 - "$here" "${1:-}" <<'PY'
 from pathlib import Path
 import shlex
 import subprocess
@@ -17,6 +17,9 @@ import sys
 import tempfile
 
 here = Path(sys.argv[1])
+if sys.argv[2] not in ('', '--sfm'):
+    sys.exit('Usage: bash jetson/check_gravity.bash [--sfm]')
+fixture = 'test_sfm_guard' if sys.argv[2] else 'check_gravity'
 cmake = Path('CMakeFiles')
 if not (cmake / 'vins_lib.dir/flags.make').exists():
     sys.exit('Build with Unix Makefiles first (jetson/build.bash).')
@@ -28,11 +31,11 @@ for line in (cmake / 'vins_lib.dir/flags.make').read_text().splitlines():
         flags[key] = shlex.split(value)
 with tempfile.TemporaryDirectory(dir='.') as scratch:
     obj = Path(scratch) / 'check.o'
-    exe = Path(scratch) / 'check_gravity'
+    exe = Path(scratch) / fixture
     link = shlex.split((cmake / 'vins_node.dir/link.txt').read_text())
     subprocess.run([link[0], *flags['CXX_DEFINES'], *flags['CXX_INCLUDES'],
                     '-O1', '-DNDEBUG', '-std=gnu++17', '-I' + str(here.parent / 'vins/src'),
-                    '-c', here / 'check_gravity.cpp', '-o', obj], check=True)
+                    '-c', here / (fixture + '.cpp'), '-o', obj], check=True)
     link[link.index('CMakeFiles/vins_node.dir/src/rosNodeTest.cpp.o')] = str(obj)
     link[link.index('-o') + 1] = str(exe)
     subprocess.run(link, check=True)
