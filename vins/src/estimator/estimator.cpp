@@ -53,9 +53,9 @@ class DepthStepCost final : public ceres::SizedCostFunction<1, 1> {
 public:
     explicit DepthStepCost(double depth) : depth_(depth) {}
     bool Evaluate(double const *const *x, double *r, double **j) const override {
-        // Soft regularization only: a 1% inverse-depth change costs one
+        // Soft regularization only: a 0.5% inverse-depth change costs one
         // residual unit. Larger steps are allowed when the images support it.
-        constexpr double relative_step = 0.01;
+        constexpr double relative_step = 0.005;
         r[0] = (x[0][0] * depth_ - 1.0) / relative_step;
         if (j && j[0]) j[0][0] = depth_ / relative_step;
         return true;
