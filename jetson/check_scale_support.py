@@ -11,20 +11,26 @@ class ScaleHold(ValueError):
     """The online guard has already latched a failure for this run."""
 
 
-def retained_ids(line):
+def depth_frame(line):
+    """Read one DepthTrace::emit record, retaining only active, kept IDs."""
     _, stamp, count, *items = line.split()
     if not stamp.startswith('stamp=') or count != f'count={len(items)}':
         raise ValueError('incomplete depth trace')
-    seen, active = set(), set()
+    seen, active = set(), {}
     for item in items:
-        key, length, _, _, _, depth, rejected, kept, _ = item.split(',')
+        key, length, _, before, tri, depth, rejected, kept, shifted = item.split(',')
         key = int(key)
         if key in seen or (rejected, kept) not in [('0', '0'), ('0', '1'), ('1', '0')]:
             raise ValueError('invalid or duplicate depth track')
         seen.add(key)
         if kept == '1' and int(length) >= 4 and 0 < float(depth) < math.inf:
-            active.add(key)
+            active[key] = (before, tri, depth, shifted)
     return float(stamp[6:]), active
+
+
+def retained_ids(line):
+    stamp, tracks = depth_frame(line)
+    return stamp, set(tracks)
 
 
 def screen(lines, *, require_support=False):
