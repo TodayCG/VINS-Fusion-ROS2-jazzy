@@ -36,7 +36,8 @@ public:
 
     // Depth is
     // measured before rejection; IDs must also survive the window slide.
-    void observe(double stamp, double bias, double depth, std::set<int> ids, size_t solved) {
+    void observe(double stamp, double bias, double depth, std::set<int> ids, size_t solved,
+                 bool aligned = true) {
         if (state_ == State::Hold) return;
         if (!std::isfinite(stamp) || !std::isfinite(bias) || !std::isfinite(depth))
             return hold("non_finite");
@@ -76,7 +77,7 @@ public:
         const size_t n = biases_.size();
         if ((biases_[(n - 1) / 2] + biases_[n / 2]) / 2.0 >= 1.0)
             return hold("startup_bias");
-        if (weak) return; // do not release startup in the grace interval
+        if (weak || !aligned) return; // do not release startup in the grace interval
         state_ = State::Ready;
         reason_ = "screen_passed";
     }

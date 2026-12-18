@@ -53,6 +53,11 @@ void benchStart() {
 
 int main() {
     benchStart();
+    ScaleGuard pending;
+    for (int i = 0; i <= 68; ++i) pending.observe(i / 8., .1, 1., original, 10, false);
+    assert(pending.state() == State::Wait);
+    pending.observe(69 / 8., .1, 1., original, 10, true);
+    assert(pending.ready());
     // Meter-scale constraints on the initial SFM reference pair, not on poses.
     const double parallax = 10. / 460.;
     assert(!ScaleGuard::usableBaseline(.000720144, .1, parallax));

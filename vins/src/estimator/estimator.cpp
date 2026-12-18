@@ -62,6 +62,15 @@ bool metricGuard()
     return enabled && guardScale() && guardDepth();
 }
 
+bool refineScale()
+{
+    static const bool enabled = [] {
+        const char *v = std::getenv("VINS_REFINE_SCALE");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return enabled && metricGuard();
+}
+
 // Separate opt-in: rejecting weak initialization pairs can change the
 // estimated scale even after the five-second startup screen succeeds.
 bool guardInitialParallax()
@@ -117,16 +126,16 @@ bool usableDepth(double depth)
 // re-evaluated at each frame after the previous change of camera origin.
 class DepthStepCost final : public ceres::SizedCostFunction<1, 1> {
 public:
-    explicit DepthStepCost(double depth) : depth_(depth) {}
+    DepthStepCost(double depth, bool refined) : depth_(depth),
+        relative_step_((metricGuard() && !refined) ? 0.0025 : 0.005) {}
     bool Evaluate(double const *const *x, double *r, double **j) const override {
         // A soft per-solve trust term, never a hard limit or a pose scale.
-        const double relative_step = metricGuard() ? 0.0025 : 0.005;
-        r[0] = (x[0][0] * depth_ - 1.0) / relative_step;
-        if (j && j[0]) j[0][0] = depth_ / relative_step;
+        r[0] = (x[0][0] * depth_ - 1.0) / relative_step_;
+        if (j && j[0]) j[0][0] = depth_ / relative_step_;
         return true;
     }
 private:
-    double depth_;
+    double depth_, relative_step_;
 };
 
 bool weakBearingChange(const FeaturePerId &id, const Matrix3d *rotations,
@@ -410,6 +419,7 @@ void Estimator::clearState()
         scaleGuard = ScaleGuard{};
     }
     mBuf.lock();
+    startupScale = StartupScale{};
     benchStart = BenchStart{};
     startAnnounced = false;
     while(!accBuf.empty())
@@ -753,7 +763,9 @@ void Estimator::processMeasurements()
             featureBuf.pop();
             mBuf.unlock();
 
-            // cout << "3" << endl;
+            // Reset must not clear the startup fit between IMU integration
+            // and its matching image. Never acquire mProcess holding mBuf.
+            mProcess.lock();
             if(USE_IMU)
             {
                 if(!initFirstPoseFlag)
@@ -772,7 +784,6 @@ void Estimator::processMeasurements()
             }
             // cout << "4" << endl;
 
-            mProcess.lock();
             const auto previousGuardState = scaleGuard.state();
             const bool initializing = solver_flag == INITIAL;
             if (guardScale() && !guardDepth()) scaleGuard.hold("unsupported_config");
@@ -862,6 +873,8 @@ void Estimator::initFirstPose(Eigen::Vector3d p, Eigen::Matrix3d r)
 
 void Estimator::processIMU(double t, double dt, const Vector3d &linear_acceleration, const Vector3d &angular_velocity)
 {
+    if (refineScale() && solver_flag == NON_LINEAR && scaleGuard.state() == ScaleGuard::State::Wait)
+        startupScale.integrate(dt, acc_0, gyr_0, linear_acceleration, angular_velocity);
     if (!first_imu)
     {
         first_imu = true;
@@ -1111,6 +1124,8 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
 
         set<int> removeIndex;
         outliersRejection(removeIndex);
+        const bool calibrate = refineScale() && scaleGuard.state() == ScaleGuard::State::Wait &&
+            startupScale.sample(header, Ps[frame_count], Rs[frame_count], tic[0]);
         if (state_trace.enabled && USE_IMU && frame_count == WINDOW_SIZE)
             state_trace.capture(header, marginalization_flag == MARGIN_OLD,
                 header - Headers[0], f_manager, removeIndex.size(), Ps[frame_count],
@@ -1147,7 +1162,9 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
             auto ids = scaleFrame.retained(f_manager, solved);
             const size_t active = ids.size();
             scaleGuard.observe(header, Bas[frame_count].norm(), scaleFrame.depth,
-                               std::move(ids), solved);
+                               std::move(ids), solved, !refineScale() || startupScale.checked);
+            if (calibrate && scaleGuard.state() == ScaleGuard::State::Wait)
+                refineStartupWindow(header);
             if (state_trace.enabled || scaleGuard.state() == ScaleGuard::State::Hold)
                 std::fprintf(stderr, "VINS_SUPPORT stamp=%.9f active=%zu solved=%zu\n",
                              header, active, solved);
@@ -1169,6 +1186,42 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
             ROS_WARN("slow post-solve stamp=%.6f through_slide_ms=%.3f refresh_ms=%.3f",
                      header, Milliseconds(shifted - post_start).count(), Milliseconds(done - shifted).count());
     }  
+}
+
+void Estimator::refineStartupWindow(double header)
+{
+    const auto fit = startupScale.fit();
+    std::fprintf(stderr, "VINS_REFINE stamp=%.9f ratio=%.8f corr=%.6f rms=%.6f scatter=%.6f action=%s\n",
+                 header, fit.factor, fit.correlation, fit.rms, fit.scatter,
+                 !fit.factor ? "hold" : fit.needsUpdate() ? "adjust" : "keep");
+    if (!(fit.factor > 0)) {
+        scaleGuard.hold("scale_unobservable");
+        return;
+    }
+    startupScale.checked = true;
+    if (!fit.needsUpdate()) return;
+    // Scale the camera centres and their velocities around a common origin.
+    // The physical IMU-camera lever arm and the IMU samples stay in metres.
+    const Vector3d origin = Ps[0] + Rs[0] * tic[0];
+    for (int i = 0; i <= frame_count; ++i) {
+        const Vector3d omega = pre_integrations[i]->gyr_0 - Bgs[i];
+        Ps[i] += (fit.factor - 1.) * (Ps[i] + Rs[i]*tic[0] - origin);
+        Vs[i] += (fit.factor - 1.) * (Vs[i] + Rs[i]*omega.cross(tic[0]));
+    }
+    for (auto &track : f_manager.feature) {
+        if (track.estimated_depth <= 0) continue;
+        track.estimated_depth *= fit.factor;
+        if (!usableDepth(track.estimated_depth)) {
+            track.estimated_depth = INIT_DEPTH;
+            track.solve_flag = 0;
+        }
+    }
+    // Drop the old linearization. Keep publication gated through the next
+    // full solve, including the usual depth, timing and bias checks.
+    delete last_marginalization_info;
+    last_marginalization_info = nullptr;
+    last_marginalization_parameter_blocks.clear();
+    startupScale.adjusted = true;
 }
 
 bool Estimator::initialStructure()
@@ -1776,7 +1829,7 @@ void Estimator::optimization()
             ++held_depths;
         } else if (guarded && it_per_id.solve_flag == 1 &&
                    usableDepth(it_per_id.estimated_depth)) {
-            problem.AddResidualBlock(new DepthStepCost(it_per_id.estimated_depth),
+            problem.AddResidualBlock(new DepthStepCost(it_per_id.estimated_depth, startupScale.adjusted),
                                      nullptr, para_Feature[feature_index]);
         }
     }
