@@ -1,6 +1,9 @@
 // Two cameras one unit apart, looking along +Z. Exercise the compiled
 // triangulation and bundle adjustment, not a copy of the guard predicate.
+#include "estimator/estimator.h"
 #include "initial/initial_sfm.h"
+#include <cstring>
+#include <new>
 #include "initial/initial_parallax.h"
 #include <cstdio>
 
@@ -57,7 +60,21 @@ static bool checkParallax() {
     return !std::isfinite(medianChange(matches, body, extrinsic));
 }
 
+static bool checkFreshEstimator() {
+    // Simulate reuse of non-zero storage; do not rely on incidental stack contents.
+    alignas(Estimator) unsigned char storage[sizeof(Estimator)];
+    std::memset(storage, 0xa5, sizeof(storage));
+    auto *estimator = new (storage) Estimator;
+    estimator->clearState();
+    bool empty = estimator->last_marginalization_info == nullptr;
+    for (auto *edge : estimator->pre_integrations) empty = empty && edge == nullptr;
+    estimator->~Estimator();
+    return empty;
+}
+
 int main() {
+    if (!checkFreshEstimator()) return 1;
+    std::puts("Estimator construction PASS");
     if (!checkParallax()) return 1;
     std::puts("Rotation-compensated parallax PASS");
     if (!check(10, true) || !check(9, true) || !check(10, false)) return 1;

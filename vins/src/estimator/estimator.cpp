@@ -370,7 +370,9 @@ thread_local CostTrace cost_trace;
 
 void vinsBeforePublish(double stamp) { phases.before_publish(stamp); }
 
-Estimator::Estimator(): f_manager{Rs}
+// clearState() also releases previous window data. The first call must be
+// safe for a local Estimator, not only a zero-initialized global instance.
+Estimator::Estimator() : pre_integrations{}, f_manager{Rs}, last_marginalization_info(nullptr)
 {
     ROS_INFO("init begins");
     initThreadFlag = false;
