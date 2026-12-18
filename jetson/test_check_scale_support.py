@@ -1,6 +1,6 @@
 import unittest
 
-from check_scale_support import screen
+from check_scale_support import ScaleHold, screen
 
 
 def run(bias=0.15, replaced=()):
@@ -29,6 +29,10 @@ class SupportTests(unittest.TestCase):
     def test_collapsed_depth_despite_healthy_overlap(self):
         lines = [s.replace('d50_m=5', 'd50_m=0.04') for s in run()]
         self.assertEqual(screen(lines), (0.15, 12, None, 0.0))
+
+    def test_online_hold_is_not_overruled_by_offline_screen(self):
+        with self.assertRaisesRegex(ScaleHold, 'solver'):
+            screen(list(run()) + ['VINS_SCALE stamp=6.1 state=HOLD reason=solver'])
 
     def test_invalid_logs(self):
         good = list(run())

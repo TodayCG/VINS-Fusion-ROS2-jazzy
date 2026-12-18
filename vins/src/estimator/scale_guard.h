@@ -1,0 +1,79 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <deque>
+#include <optional>
+#include <set>
+#include <utility>
+#include <vector>
+
+// DCW2 ground experiments only. This screens for missing scale support;
+// passing the screen does not establish metric accuracy. No pose corrections.
+class ScaleGuard {
+public:
+    enum class State { Wait, Ready, Hold };
+    State state() const { return state_; }
+    bool ready() const { return state_ == State::Ready; }
+    const char *reason() const { return reason_; }
+    const char *label() const {
+        return ready() ? "READY" : state_ == State::Wait ? "WAIT" : "HOLD";
+    }
+
+    void hold(const char *why) {
+        if (state_ == State::Hold) return;
+        state_ = State::Hold;
+        reason_ = why;
+    }
+
+    // Same source-time windows as jetson/check_scale_support.py. Depth is
+    // measured before rejection; IDs must also survive the window slide.
+    void observe(double stamp, double bias, double depth, std::set<int> ids) {
+        if (state_ == State::Hold) return;
+        if (!std::isfinite(stamp) || !std::isfinite(bias) || !std::isfinite(depth))
+            return hold("non_finite");
+        if (!history_.empty()) {
+            const double dt = stamp - history_.back().first;
+            if (dt <= 0 || dt > 0.2) return hold("source_time");
+        } else {
+            first_ = stamp;
+        }
+        if (sustained(shallow_, depth <= 0.1, stamp)) return hold("shallow_depth");
+        while (history_.size() > 1 && history_[1].first <= stamp - 1.0)
+            history_.pop_front();
+        if (!history_.empty() && history_.front().first <= stamp - 1.0) {
+            int shared = 0;
+            for (int id : ids) {
+                if (history_.front().second.count(id) && ++shared >= 10) break;
+            }
+            if (sustained(low_, shared < 10, stamp)) return hold("track_loss");
+        }
+        // Bound storage even for a malformed stream of tiny positive steps.
+        if (history_.size() >= 256) return hold("source_rate");
+        history_.emplace_back(stamp, std::move(ids));
+        if (ready()) return;
+        if (stamp - first_ < 5.0) {
+            biases_.push_back(bias);
+            return;
+        }
+        std::sort(biases_.begin(), biases_.end());
+        const size_t n = biases_.size();
+        if ((biases_[(n - 1) / 2] + biases_[n / 2]) / 2.0 >= 1.0)
+            return hold("startup_bias");
+        state_ = State::Ready;
+        reason_ = "screen_passed";
+    }
+
+private:
+    static bool sustained(std::optional<double> &since, bool bad, double now) {
+        if (!bad) since.reset();
+        else if (!since) since = now;
+        return since && now - *since >= 0.2;
+    }
+    State state_ = State::Wait;
+    const char *reason_ = "startup";
+    std::optional<double> low_, shallow_;
+    double first_ = 0;
+    std::vector<double> biases_;
+    std::deque<std::pair<double, std::set<int>>> history_;
+};

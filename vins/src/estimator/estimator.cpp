@@ -41,6 +41,43 @@ bool guardDepth()
     return enabled && lowParallaxExperiment();
 }
 
+bool guardScale()
+{
+    static const bool enabled = [] {
+        const char *v = std::getenv("VINS_GUARD_SCALE");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return enabled;
+}
+
+// Match StateTrace's lower median and DepthTrace's retained IDs, even with
+// all diagnostic logging disabled. Do not use post-slide depths as inputs.
+struct ScaleFrame {
+    double depth = -1;
+    std::set<int> candidates;
+    void capture(const FeatureManager &fm, int current) {
+        std::vector<double> depths;
+        for (const auto &f : fm.feature) {
+            const int n = static_cast<int>(f.feature_per_frame.size());
+            if (n < 4 || f.start_frame + n - 1 != current ||
+                !std::isfinite(f.estimated_depth) || f.estimated_depth <= 0) continue;
+            depths.push_back(f.estimated_depth);
+            candidates.insert(f.feature_id);
+        }
+        if (!depths.empty()) {
+            auto mid = depths.begin() + (depths.size() - 1) / 2;
+            std::nth_element(depths.begin(), mid, depths.end());
+            depth = *mid;
+        }
+    }
+    std::set<int> retained(const FeatureManager &fm) const {
+        std::set<int> ids;
+        for (const auto &f : fm.feature)
+            if (candidates.count(f.feature_id)) ids.insert(f.feature_id);
+        return ids;
+    }
+};
+
 bool usableDepth(double depth)
 {
     return std::isfinite(depth) && depth > kMinSceneDepth;
@@ -336,6 +373,11 @@ void Estimator::shutdown()
 void Estimator::clearState()
 {
     mProcess.lock();
+    if (guardScale()) {
+        std::lock_guard<std::mutex> lock(mPropagate);
+        allowPropagation = false;
+        scaleGuard = ScaleGuard{};
+    }
     mBuf.lock();
     while(!accBuf.empty())
         accBuf.pop();
@@ -519,7 +561,8 @@ void Estimator::inputIMU(double t, const Vector3d &linearAcceleration, const Vec
     {
         mPropagate.lock();
         fastPredictIMU(t, linearAcceleration, angularVelocity);
-        pubLatestOdometry(latest_P, latest_Q, latest_V, t);
+        if (!guardScale() || (allowPropagation && t >= propagationBase && t - propagationBase <= 0.2))
+            pubLatestOdometry(latest_P, latest_Q, latest_V, t);
         mPropagate.unlock();
     }
 }
@@ -657,7 +700,14 @@ void Estimator::processMeasurements()
             // cout << "4" << endl;
 
             mProcess.lock();
+            const auto previousGuardState = scaleGuard.state();
+            const bool initializing = solver_flag == INITIAL;
+            if (guardScale() && !guardDepth()) scaleGuard.hold("unsupported_config");
             processImage(feature.second, feature.first);
+            if (guardScale() && (previousGuardState != scaleGuard.state() ||
+                (initializing && solver_flag == NON_LINEAR && scaleGuard.state() == ScaleGuard::State::Wait)))
+                std::fprintf(stderr, "VINS_SCALE stamp=%.9f state=%s reason=%s\n",
+                             feature.first, scaleGuard.label(), scaleGuard.reason());
             prevTime = curTime;
 
             // cout << "5" << endl;
@@ -673,20 +723,17 @@ void Estimator::processMeasurements()
             header.stamp.nanosec = nsec_ts;
 
             phases.prepared = PhaseClock::now();
-            if (solver_flag != NON_LINEAR)
+            const bool publish = !guardScale() || scaleGuard.ready();
+            if (solver_flag != NON_LINEAR || !publish)
                 phases.valid = false;
-            pubOdometry(*this, header);
-            // cout << "5-1" << endl;
-            pubKeyPoses(*this, header);
-            // cout << "5-2" << endl;
-            pubCameraPose(*this, header);
-            // cout << "5-3" << endl;
-            pubPointCloud(*this, header);
-            // cout << "5-4" << endl;
-            pubKeyframe(*this);
-            // cout << "5-5" << endl;
-            pubTF(*this, header);
-            // cout << "5-6" << endl;
+            if (publish) {
+                pubOdometry(*this, header);
+                pubKeyPoses(*this, header);
+                pubCameraPose(*this, header);
+                pubPointCloud(*this, header);
+                pubKeyframe(*this);
+                pubTF(*this, header);
+            }
             mProcess.unlock();
             if (state_trace.enabled) state_trace.emit();
             if (cost_trace.enabled) cost_trace.emit();
@@ -991,6 +1038,9 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                 header - Headers[0], f_manager, removeIndex.size(), Ps[frame_count],
                 Vs[frame_count], Bas[frame_count], Bgs[frame_count], frame_count);
         if (log_depth) depth_trace.snapshot(f_manager, &DepthTrace::Track::solved, &removeIndex);
+        ScaleFrame scaleFrame;
+        const bool screen = guardScale() && scaleGuard.state() != ScaleGuard::State::Hold;
+        if (screen) scaleFrame.capture(f_manager, frame_count);
         f_manager.removeOutlier(removeIndex);
         if (! MULTIPLE_THREAD)
         {
@@ -1014,6 +1064,9 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
         phases.shifted = PhaseClock::now();
         f_manager.removeFailures();
         if (log_depth) depth_trace.snapshot(f_manager, &DepthTrace::Track::shifted);
+        if (screen)
+            scaleGuard.observe(header, Bas[frame_count].norm(), scaleFrame.depth,
+                               scaleFrame.retained(f_manager));
         // prepare output of VINS
         key_poses.clear();
         for (int i = 0; i <= WINDOW_SIZE; i++)
@@ -1638,6 +1691,7 @@ void Estimator::optimization()
     } else {
         ceres::Solve(options, &problem, &summary);
     }
+    if (guardScale() && !summary.IsSolutionUsable()) scaleGuard.hold("solver");
     if (state_trace.enabled && USE_IMU && solver_flag == NON_LINEAR && frame_count == WINDOW_SIZE) {
         state_trace.initial_cost = summary.initial_cost;
         state_trace.final_cost = summary.final_cost;
@@ -2149,6 +2203,10 @@ void Estimator::updateLatestStates()
 {
     mPropagate.lock();
     latest_time = Headers[frame_count] + td;
+    if (guardScale()) {
+        allowPropagation = scaleGuard.ready();
+        propagationBase = latest_time;
+    }
     latest_P = Ps[frame_count];
     latest_Q = Rs[frame_count];
     latest_V = Vs[frame_count];

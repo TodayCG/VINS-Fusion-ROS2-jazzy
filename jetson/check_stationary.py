@@ -18,6 +18,8 @@ def read_poses(lines):
     initialized = False
     solve = None
     for line in lines:
+        if line.startswith('VINS_SCALE ') and 'state=HOLD' in line:
+            raise ValueError(line.strip())
         if 'Initialization finish!' in line or 'system reboot!' in line:
             initialized = 'Initialization finish!' in line
             poses.clear()

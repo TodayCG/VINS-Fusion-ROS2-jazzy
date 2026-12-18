@@ -7,6 +7,10 @@ from pathlib import Path
 from statistics import median
 
 
+class ScaleHold(ValueError):
+    """The online guard has already latched a failure for this run."""
+
+
 def retained_ids(line):
     _, stamp, count, *items = line.split()
     if not stamp.startswith('stamp=') or count != f'count={len(items)}':
@@ -33,6 +37,8 @@ def screen(lines):
     low_since = first_loss = None
     shallow_since = first_shallow = None
     for line in lines:
+        if line.startswith('VINS_SCALE ') and 'state=HOLD' in line:
+            raise ScaleHold(line.strip())
         if 'system reboot!' in line or 'Linear solver failure' in line:
             raise ValueError('reboot or solver error')
         if 'Initialization finish!' in line:
@@ -90,6 +96,9 @@ def main():
     try:
         with args.log.open(errors='replace') as stream:
             bias, minimum, loss, shallow = screen(stream)
+    except ScaleHold as exc:
+        print(f'HOLD: {exc}')
+        return 1
     except (ValueError, KeyError, OSError) as exc:
         parser.exit(2, f'INCONCLUSIVE: {exc}\n')
     print(f'First 5 s median accel bias: {bias:.3f} m/s^2; minimum 1 s ID overlap: {minimum}')

@@ -19,6 +19,10 @@ class StationaryTests(unittest.TestCase):
         self.quiet.__enter__()
         self.addCleanup(self.quiet.__exit__, None, None, None)
 
+    def test_scale_hold_invalidates_earlier_poses(self):
+        with self.assertRaisesRegex(ValueError, 'track_loss'):
+            read_poses(self.lines + ['VINS_SCALE stamp=100.3 state=HOLD reason=track_loss'])
+
     def test_live_age(self):
         poses = read_poses(self.lines)
         for now, expected in [(100.25, True), (101, False), (99, False)]:

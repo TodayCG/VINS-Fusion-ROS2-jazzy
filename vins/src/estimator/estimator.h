@@ -22,6 +22,7 @@
 #include <eigen3/Eigen/Geometry>
 
 #include "parameters.h"
+#include "scale_guard.h"
 #include "feature_manager.h"
 #include "../utility/utility.h"
 #include "../utility/tic_toc.h"
@@ -184,5 +185,8 @@ class Estimator
     bool initThreadFlag;
 
   private:
+    ScaleGuard scaleGuard; // measurement thread, under mProcess
+    bool allowPropagation = false; // under mPropagate, only after refreshing latest_P
+    double propagationBase = 0;
     std::atomic<bool> stopRequested{false};
 };
