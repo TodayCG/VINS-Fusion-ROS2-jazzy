@@ -44,7 +44,7 @@ export VINS_GUARD_SCALE=1
 
 ```bash
 log="${run_dir:?请先设置本轮目录}/vins.log" &&
-grep -E '^VINS_(PARALLAX|SFM|BASELINE|SEEDS|SCALE) ' "$log" | tail -12 &&
+grep -E '^VINS_(STARTUP|PARALLAX|SFM|BASELINE|SEEDS|SCALE) ' "$log" | tail -12 &&
 grep '^VINS_SUPPORT ' "$log" | tail -1
 ```
 
@@ -79,9 +79,15 @@ export VINS_GUARD_DEPTH=1 VINS_GUARD_SCALE=1 VINS_METRIC_GUARD=1
 
 | 检查项 | 预期结果 |
 | --- | --- |
+| `VINS_STARTUP state=KEEP_STILL` | 先放稳，暂时不要移动 |
+| `VINS_STARTUP state=MOVE` | 已有至少 1 秒平稳的 IMU 数据，现在再做初始化动作，不计入量距 |
 | `VINS_SEEDS sfm=… fallback=…` | `sfm` 为沿用多帧三维点的数量。其余点从初值开始，不算已测深度 |
 | `VINS_SCALE` | 从 `WAIT` 到 `READY`；出现 `HOLD` 就停止本轮验收 |
 | 50 cm 往返 | 去、回各 45～55 cm，回点误差 ≤ 2 cm，静止最大间距 ≤ 20 mm，源时间最大间隔 ≤ 200 ms |
+
+如果启动时已经在动，先放稳等 `MOVE`，再重新做初始化动作。静放检查不能识别匀速直线运动，不等于已定位。
+
+一直没有 `MOVE`？检查相机首帧之后的原始 IMU：连续 1 秒内采样间隔 ≤ 20 ms、角速度模长 ≤ 0.01 rad/s、加速度模长与配置重力差 ≤ 0.15 m/s²、加速度向量与窗口起点之差 ≤ 0.10 m/s²。中断后重新计时。
 
 初始化保留多帧算出的深度，不再只用前两帧重算。有前后采样时，按图像时刻插值加速度和角速度。已求解点的逆深度软约束改为 0.25% 对应 1 个残差单位；不缩放位姿，也不强制回零。`unset VINS_METRIC_GUARD` 后重启即可恢复原路径。
 
@@ -119,7 +125,7 @@ bash jetson/check_gravity.bash --sfm
 
 ## 先排查测距风险
 
-**实机测距未通过。** 静止稳定、回到起点误差小，都不能证明移动距离准确。以下只读检查不修改位姿或自动停止节点。使用从初始化开始的完整日志，检查时至少要有 5 秒配对的状态和深度记录。
+**旧版实机测距未通过，新版待实机复测。** 静止稳定、回到起点误差小，都不能证明移动距离准确。以下只读检查不修改位姿或自动停止节点。使用从初始化开始的完整日志，检查时至少要有 5 秒配对的状态和深度记录。
 
 ```bash
 python3 jetson/check_scale_support.py --require-support "${run_dir:?请先设置本轮目录}/vins.log"
@@ -153,6 +159,12 @@ python3 jetson/trace_depth_change.py "${run_dir:?请先设置本轮目录}/vins.
 | 第 3 轮 | 53.98 / 54.62 cm | 8.07 mm | 26 | 1.007 | 0.999 | 1.005 |
 
 两轮距离都偏大，但只有第二轮出现明显的同点深度增长。这个比值不是距离误差，也不是用于校正位姿的系数。
+
+### 移动中启动：不把错误的第一次初始化当成有效定位
+
+从另一份 50 cm 录包的 62.230 秒起播，第一帧时机身已在动。`fb88bc0` 虽然显示 `READY`，去程却测成 55.35 cm（未通过）。加上静放检查后，同一段 23 秒回放等到第 13.46 秒才提示 `MOVE`，期间没有初始化或输出位姿。**这是防误用，不算测距通过。**
+
+另一次深度支持不足的录包从 64 秒起播，触发 `HOLD reason=weak_depth_support` 后，新增位姿为 0 条。
 
 ### 扣掉转动后，初始化有何变化？
 

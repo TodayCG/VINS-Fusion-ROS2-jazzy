@@ -23,6 +23,7 @@
 
 #include "parameters.h"
 #include "scale_guard.h"
+#include "bench_start.h"
 #include "feature_manager.h"
 #include "../utility/utility.h"
 #include "../utility/tic_toc.h"
@@ -185,6 +186,8 @@ class Estimator
     bool initThreadFlag;
 
   private:
+    BenchStart benchStart; // raw IMU under mBuf, checked by the measurement thread
+    bool startAnnounced = false;
     ScaleGuard scaleGuard; // measurement thread, under mProcess
     bool allowPropagation = false; // under mPropagate, only after refreshing latest_P
     double propagationBase = 0;

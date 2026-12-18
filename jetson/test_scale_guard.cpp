@@ -1,4 +1,5 @@
 #include "../vins/src/estimator/scale_guard.h"
+#include "../vins/src/estimator/bench_start.h"
 #include <cassert>
 #include <limits>
 #include <string>
@@ -23,7 +24,35 @@ void held(const ScaleGuard &g, const std::string &reason) {
     assert(g.state() == State::Hold && !g.ready() && reason == g.reason());
 }
 
+void benchStart() {
+    BenchStart s;
+    const BenchStart::Vec a{0, 0, 9.81};
+    const auto feed = [&](int from, int to) {
+        for (int i = from; i <= to; ++i) s.observe(i / 128., a, {}, 9.81);
+    };
+    for (int i = 0; i < 200; ++i) s.observe(i / 128., a, {0, 0.02, 0}, 9.81);
+    assert(!s.quiet());
+    feed(200, 300);
+    s.observe(301 / 128., {0.12, 0, 9.81}, {}, 9.81); // change of direction
+    feed(302, 410);
+    assert(!s.quiet());
+    feed(420, 530); // gap
+    s.observe(531 / 128., a, {NAN, 0, 0}, 9.81);
+    feed(532, 642);
+    s.observe(643 / 128., {0, 0, 10.1}, {}, 9.81);
+    feed(644, 740);
+    feed(730, 857); // backwards, then just under one second
+    assert(!s.allows(10));
+    feed(858, 858);
+    assert(s.quiet() && !s.allows(729 / 128.) && s.allows(730 / 128.));
+    s.observe(7, a, {1, 2, 3}, 9.81); // now motion is expected
+    assert(s.allows(7));
+    s = BenchStart{};
+    assert(!s.allows(7));
+}
+
 int main() {
+    benchStart();
     // Meter-scale constraints on the initial SFM reference pair, not on poses.
     const double parallax = 10. / 460.;
     assert(!ScaleGuard::usableBaseline(.000720144, .1, parallax));

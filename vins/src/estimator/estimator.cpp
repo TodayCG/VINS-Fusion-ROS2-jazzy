@@ -410,6 +410,8 @@ void Estimator::clearState()
         scaleGuard = ScaleGuard{};
     }
     mBuf.lock();
+    benchStart = BenchStart{};
+    startAnnounced = false;
     while(!accBuf.empty())
         accBuf.pop();
     while(!gyrBuf.empty())
@@ -632,8 +634,17 @@ bool Estimator::getIMUInterval(double t0, double t1, vector<pair<double, Eigen::
             // std::cout << "1) gyr pop" << std::endl;
             gyrBuf.pop();
         }
+        // Only count raw samples after the first image. Neither pre-roll
+        // from before the camera started nor interpolated samples qualify.
+        const bool observe_start = metricGuard() && first_imu && !benchStart.quiet();
         while (accBuf.front().first < t1)
         {
+            if (observe_start) {
+                const auto &a = accBuf.front().second;
+                const auto &w = gyrBuf.front().second;
+                benchStart.observe(accBuf.front().first, {a.x(), a.y(), a.z()},
+                                   {w.x(), w.y(), w.z()}, G.norm());
+            }
             accVector.push_back(accBuf.front());
             // std::cout << "2) acc pop" << std::endl;
             accBuf.pop();
@@ -716,6 +727,13 @@ void Estimator::processMeasurements()
             if(USE_IMU)
             {
                 // cout << "2-1)" << endl;
+                // At startup a camera can precede the very first IMU sample.
+                // There is no left endpoint yet; wait for a bracketed image.
+                if (metricGuard() && !first_imu && !accBuf.empty() && accBuf.front().first > curTime) {
+                    featureBuf.pop();
+                    mBuf.unlock();
+                    continue;
+                }
                 if (!getIMUInterval(prevTime, curTime, accVector, gyrVector)) {
                     featureBuf.pop();
                     mBuf.unlock();
@@ -882,6 +900,8 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
 {
 
 
+    if (metricGuard() && solver_flag == INITIAL && frame_count == 0)
+        std::fprintf(stderr, "VINS_STARTUP state=KEEP_STILL stamp=%.9f\n", header);
     phases.image = PhaseClock::now();
     // The pose log already includes this image stamp.
     phases.printed = PhaseClock::now();
@@ -1153,6 +1173,13 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
 
 bool Estimator::initialStructure()
 {
+    if (metricGuard()) {
+        if (!benchStart.allows(Headers[0] + td)) return false;
+        if (!startAnnounced) {
+            std::fprintf(stderr, "VINS_STARTUP state=MOVE stamp=%.9f\n", Headers[frame_count]);
+            startAnnounced = true;
+        }
+    }
     TicToc t_sfm;
     //check imu observibility
     {
