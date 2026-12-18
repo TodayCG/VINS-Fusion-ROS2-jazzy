@@ -4,6 +4,8 @@
 
 已包含 C++17、`cv_bridge.hpp`、IMU `BEST_EFFORT`、初始化窗口、边缘化内存释放、退出清理和可选诊断。不需要再改源码或重复打补丁。
 
+> `codex/dcw2-depth-guard` 是[深度保护实验分支](jetson/DEPTH_GUARD.md)，默认关闭。下方安装命令仍指向正式分支。
+
 ## 1. 获取修补版
 
 ```bash

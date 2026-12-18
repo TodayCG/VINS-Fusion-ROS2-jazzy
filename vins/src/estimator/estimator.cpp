@@ -29,6 +29,41 @@ bool lowParallaxExperiment()
     return enabled && USE_IMU && !STEREO && !ESTIMATE_TD && !ESTIMATE_EXTRINSIC;
 }
 
+// DCW2 bench only: the working scene is beyond 10 cm. A tiny positive
+// depth is not a usable estimate. Reject it instead of pinning it to 10 cm.
+constexpr double kMinSceneDepth = 0.1;
+bool guardDepth()
+{
+    static const bool enabled = [] {
+        const char *v = std::getenv("VINS_GUARD_DEPTH");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return enabled && lowParallaxExperiment();
+}
+
+bool usableDepth(double depth)
+{
+    return std::isfinite(depth) && depth > kMinSceneDepth;
+}
+
+// A temporary trust term on a carried landmark, not a range measurement.
+// It is intentionally NOT added to the marginalization prior. Its centre is
+// re-evaluated at each frame after the previous change of camera origin.
+class DepthStepCost final : public ceres::SizedCostFunction<1, 1> {
+public:
+    explicit DepthStepCost(double depth) : depth_(depth) {}
+    bool Evaluate(double const *const *x, double *r, double **j) const override {
+        // Soft regularization only: a 1% inverse-depth change costs one
+        // residual unit. Larger steps are allowed when the images support it.
+        constexpr double relative_step = 0.01;
+        r[0] = (x[0][0] * depth_ - 1.0) / relative_step;
+        if (j && j[0]) j[0][0] = depth_ / relative_step;
+        return true;
+    }
+private:
+    double depth_;
+};
+
 bool weakBearingChange(const FeaturePerId &id, const Matrix3d *rotations,
                        const Matrix3d &camera_to_body)
 {
@@ -36,12 +71,17 @@ bool weakBearingChange(const FeaturePerId &id, const Matrix3d *rotations,
     if (views.size() < 2) return false;
     const Matrix3d first = rotations[id.start_frame] * camera_to_body;
     const Vector3d ray = first * views.front().point.normalized();
-    constexpr double pixel_threshold = 1.0;
+    // With a stationary camera a single noisy view is not triangulation
+    // evidence. Require repeated parallax on tracks used by the solver.
+    const bool guarded = guardDepth();
+    const double pixel_threshold = guarded ? 2.0 : 1.0;
+    int required = guarded && views.size() >= 4 ? 2 : 1;
     const double limit = pixel_threshold / FOCAL_LENGTH;
     for (size_t i = 1; i < views.size(); ++i) {
         const Vector3d other = rotations[id.start_frame + i] *
             (camera_to_body * views[i].point.normalized());
-        if (!((other - ray).squaredNorm() < limit * limit)) return false;
+        if ((other - ray).squaredNorm() < limit * limit) continue;
+        if (--required == 0) return false;
     }
     return true;
 }
@@ -237,7 +277,8 @@ struct CostBreakdown {
                 ++failures;
                 continue;
             }
-            if (dynamic_cast<const MarginalizationFactor *>(factor)) prior += value;
+            if (dynamic_cast<const MarginalizationFactor *>(factor) ||
+                dynamic_cast<const DepthStepCost *>(factor)) prior += value;
             else if (dynamic_cast<const IMUFactor *>(factor)) imu += value;
             else if (dynamic_cast<const ProjectionTwoFrameOneCamFactor *>(factor) ||
                      dynamic_cast<const ProjectionTwoFrameTwoCamFactor *>(factor) ||
@@ -919,6 +960,14 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                 std::fprintf(stderr, "VINS_WEAK_SEED stamp=%.9f seeds=%d\n", header, weak_seeds);
         }
         f_manager.triangulate(frame_count, Ps, Rs, tic, ric);
+        if (guardDepth()) {
+            for (auto &track : f_manager.feature) {
+                if (track.feature_per_frame.size() >= 2 && !usableDepth(track.estimated_depth)) {
+                    track.estimated_depth = INIT_DEPTH;
+                    track.solve_flag = 0;
+                }
+            }
+        }
         if (log_depth) depth_trace.snapshot(f_manager, &DepthTrace::Track::triangulated);
 
         // optimization
@@ -1490,6 +1539,10 @@ void Estimator::optimization()
 
     const bool hold_weak = lowParallaxExperiment() && solver_flag == NON_LINEAR &&
                            frame_count == WINDOW_SIZE;
+    const bool guarded = hold_weak && guardDepth();
+    // setDepth marks even constant parameters as solved. Keep unsolved
+    // seeds distinct until they have actually been free in a solve.
+    std::vector<FeaturePerId *> held_seeds;
     int held_depths = 0;
     int f_m_cnt = 0;
     int feature_index = -1;
@@ -1537,7 +1590,13 @@ void Estimator::optimization()
         }
         if (hold_weak && weakBearingChange(it_per_id, Rs, ric[0])) {
             problem.SetParameterBlockConstant(para_Feature[feature_index]);
+            if (guarded && it_per_id.solve_flag == 0)
+                held_seeds.push_back(&it_per_id);
             ++held_depths;
+        } else if (guarded && it_per_id.solve_flag == 1 &&
+                   usableDepth(it_per_id.estimated_depth)) {
+            problem.AddResidualBlock(new DepthStepCost(it_per_id.estimated_depth),
+                                     nullptr, para_Feature[feature_index]);
         }
     }
     if (hold_weak && depth_trace.enabled && state_trace.enabled)
@@ -1598,6 +1657,13 @@ void Estimator::optimization()
     //printf("solver costs: %f \n", t_solver.toc());
 
     double2vector();
+    if (guarded) {
+        for (auto *seed : held_seeds) seed->solve_flag = 0;
+        for (auto &track : f_manager.feature) {
+            if (track.feature_per_frame.size() >= 4 && !usableDepth(track.estimated_depth))
+                track.solve_flag = 2;
+        }
+    }
     //printf("frame_count: %d \n", frame_count);
 
     if(frame_count < WINDOW_SIZE)
@@ -1649,7 +1715,7 @@ void Estimator::optimization()
                 ++feature_index;
 
                 int imu_i = it_per_id.start_frame, imu_j = imu_i - 1;
-                if (imu_i != 0)
+                if (imu_i != 0 || (guarded && it_per_id.solve_flag == 2))
                     continue;
 
                 Vector3d pts_i = it_per_id.feature_per_frame[0].point;
@@ -1925,6 +1991,14 @@ void Estimator::slideWindowOld()
         P0 = back_P0 + back_R0 * tic[0];
         P1 = Ps[0] + Rs[0] * tic[0];
         f_manager.removeBackShiftDepth(R0, P0, R1, P1);
+        if (guardDepth()) {
+            for (auto &track : f_manager.feature) {
+                if (track.solve_flag != 2 && !usableDepth(track.estimated_depth)) {
+                    track.estimated_depth = -1.0;
+                    track.solve_flag = 0;
+                }
+            }
+        }
     }
     else
         f_manager.removeBack();
@@ -2007,6 +2081,10 @@ void Estimator::outliersRejection(set<int> &removeIndex)
         int imu_i = it_per_id.start_frame, imu_j = imu_i - 1;
         Vector3d pts_i = it_per_id.feature_per_frame[0].point;
         double depth = it_per_id.estimated_depth;
+        if (guardDepth() && !usableDepth(depth)) {
+            removeIndex.insert(it_per_id.feature_id);
+            continue;
+        }
         for (auto &it_per_frame : it_per_id.feature_per_frame)
         {
             imu_j++;
