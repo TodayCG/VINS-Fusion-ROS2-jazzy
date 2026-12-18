@@ -51,8 +51,32 @@ void benchStart() {
     assert(!s.allows(7));
 }
 
+void startupSolve() {
+    ScaleGuard g;
+    assert(g.solveBudget(.032, false) == .032);
+    assert(g.solveBudget(.032, true) == .064);
+    assert(g.solveBudget(.040, true) == .080);
+    assert(g.solveBudget(.080, true) == .100);
+    g.checkSolve(false, true, true, 6, 8); // Opt-out: preserve prior behaviour.
+    g.checkSolve(true, true, false, 2, 8); // Normal early convergence.
+    g.checkSolve(true, true, true, 8, 8); // Full iteration limit.
+    assert(g.state() == State::Wait);
+    g.checkSolve(true, true, true, 7, 8);
+    held(g, "startup_solver_timeout");
+    g.checkSolve(true, true, false, 2, 8);
+    held(g, "startup_solver_timeout");
+    assert(g.solveBudget(.040, true) == .040);
+    g = startup();
+    assert(g.ready() && g.solveBudget(.032, true) == .032);
+    g.checkSolve(true, true, true, 6, 8);
+    assert(g.ready());
+    g.checkSolve(true, false, false, -1, 8);
+    held(g, "solver");
+}
+
 int main() {
     benchStart();
+    startupSolve();
     ScaleGuard pending;
     for (int i = 0; i <= 68; ++i) pending.observe(i / 8., .1, 1., original, 10, false);
     assert(pending.state() == State::Wait);

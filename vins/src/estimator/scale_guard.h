@@ -26,6 +26,22 @@ public:
         reason_ = why;
     }
 
+    // Startup scale depends on the complete pre-publication trajectory.
+    // Give these solves headroom for scheduling jitter, never online solves.
+    double solveBudget(double online, bool refine) const {
+        if (!refine || state_ != State::Wait) return online;
+        return std::min(2.0 * online, 0.1);
+    }
+
+    // Ceres can report a usable partial solution on timeout. Accept normal
+    // convergence and the full iteration budget, but never release a scale
+    // built from a time-truncated startup solve.
+    void checkSolve(bool refine, bool usable, bool no_convergence, int last, int limit) {
+        if (!usable) return hold("solver");
+        if (refine && state_ == State::Wait && no_convergence && last < limit)
+            hold("startup_solver_timeout");
+    }
+
     // DCW2 bench sanity check: at the nearest accepted depth even a
     // transverse shift should provide about one keyframe of parallax.
     // A retry is preferable to using a near-zero positive alignment scale.

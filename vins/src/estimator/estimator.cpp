@@ -1857,10 +1857,10 @@ void Estimator::optimization()
     //options.use_nonmonotonic_steps = true;
 
 
-    if (marginalization_flag == MARGIN_OLD)
-        options.max_solver_time_in_seconds = SOLVER_TIME * 4.0 / 5.0;
-    else
-        options.max_solver_time_in_seconds = SOLVER_TIME;
+    const double online_budget = marginalization_flag == MARGIN_OLD
+        ? SOLVER_TIME * 4.0 / 5.0 : SOLVER_TIME;
+    const bool refine = refineScale();
+    options.max_solver_time_in_seconds = scaleGuard.solveBudget(online_budget, refine);
     TicToc t_solver;
     ceres::Solver::Summary summary;
     if (cost_trace.enabled && state_trace.enabled && USE_IMU &&
@@ -1872,7 +1872,13 @@ void Estimator::optimization()
     } else {
         ceres::Solve(options, &problem, &summary);
     }
-    if (guardScale() && !summary.IsSolutionUsable()) scaleGuard.hold("solver");
+    if (guardScale()) {
+        // Ceres iteration 0 evaluates the initial state; it is not a step.
+        const int last = summary.iterations.empty() ? -1 : summary.iterations.back().iteration;
+        scaleGuard.checkSolve(refine, summary.IsSolutionUsable(),
+                              summary.termination_type == ceres::NO_CONVERGENCE,
+                              last, options.max_num_iterations);
+    }
     if (state_trace.enabled && USE_IMU && solver_flag == NON_LINEAR && frame_count == WINDOW_SIZE) {
         state_trace.initial_cost = summary.initial_cost;
         state_trace.final_cost = summary.final_cost;
