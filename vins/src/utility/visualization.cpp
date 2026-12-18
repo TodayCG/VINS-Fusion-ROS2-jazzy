@@ -8,6 +8,7 @@
  *******************************************************/
 
 #include "visualization.h"
+#include <cstdio>
 
 // using namespace ros;
 using namespace Eigen;
@@ -151,7 +152,8 @@ void printStatistics(const Estimator &estimator, double t)
 
 void vinsBeforePublish(double stamp);
 
-void pubOdometry(const Estimator &estimator, const std_msgs::msg::Header &header)
+void pubOdometry(const Estimator &estimator, const std_msgs::msg::Header &header,
+                 const SolverTiming &timing)
 {
     if (estimator.solver_flag == Estimator::SolverFlag::NON_LINEAR)
     {
@@ -205,9 +207,17 @@ void pubOdometry(const Estimator &estimator, const std_msgs::msg::Header &header
               << estimator.Vs[WINDOW_SIZE].z() << "," << endl;
         foutC.close();
         Eigen::Vector3d tmp_T = estimator.Ps[WINDOW_SIZE];
-        printf("time: %f, t: %f %f %f q: %f %f %f %f \n", header.stamp.sec + header.stamp.nanosec * (1e-9),
-                                                          tmp_T.x(), tmp_T.y(), tmp_T.z(),
-                                                          tmp_Q.w(), tmp_Q.x(), tmp_Q.y(), tmp_Q.z());
+        // Keep the two-line check_stationary.py format in the existing stdout
+        // write, after /odometry publication. No per-frame /rosout message.
+        char prefix[128]{};
+        if (timing.completed_at > 0)
+            std::snprintf(prefix, sizeof(prefix),
+                          "[INFO] [%.9f] [vins_timing]: solver costs: %f [ms]\n",
+                          timing.completed_at, timing.duration_ms);
+        std::printf("%stime: %f, t: %f %f %f q: %f %f %f %f \n", prefix,
+                    header.stamp.sec + header.stamp.nanosec * 1e-9,
+                    tmp_T.x(), tmp_T.y(), tmp_T.z(),
+                    tmp_Q.w(), tmp_Q.x(), tmp_Q.y(), tmp_Q.z());
         std::fflush(stdout);
     }
 }

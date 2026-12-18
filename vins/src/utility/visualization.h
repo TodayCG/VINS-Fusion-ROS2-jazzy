@@ -51,7 +51,14 @@ void pubTrackImage(const cv::Mat &imgTrack, const double t);
 
 void printStatistics(const Estimator &estimator, double t);
 
-void pubOdometry(const Estimator &estimator, const std_msgs::msg::Header &header);
+// Unix time for age checks; monotonic time for the duration. A pose produced
+// by initialization has no regular nonlinear solve to pair with it.
+struct SolverTiming {
+    double completed_at = 0;
+    double duration_ms = 0;
+};
+void pubOdometry(const Estimator &estimator, const std_msgs::msg::Header &header,
+                 const SolverTiming &timing);
 
 void pubInitialGuess(const Estimator &estimator, const std_msgs::msg::Header &header);
 

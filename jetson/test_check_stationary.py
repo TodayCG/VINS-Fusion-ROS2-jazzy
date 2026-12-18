@@ -23,6 +23,15 @@ class StationaryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'track_loss'):
             read_poses(self.lines + ['VINS_SCALE stamp=100.3 state=HOLD reason=track_loss'])
 
+    def test_post_publish_timing_pairs_only_with_its_own_pose(self):
+        lines = [line.replace('[]: solver', '[vins_timing]: solver') for line in self.lines]
+        self.assertEqual(read_poses(lines), read_poses(self.lines))
+        # A fresh last pose cannot hide a slow earlier solve.
+        lines[1] = lines[1].replace('100.020000', '100.190000')
+        lines[3] = lines[3].replace('100.120000', '100.200000')
+        with patch('check_stationary.time.time', return_value=100.25):
+            self.assertFalse(check(read_poses(lines), 0.2, 5, 300, age_ms=150))
+
     def test_live_age(self):
         poses = read_poses(self.lines)
         for now, expected in [(100.25, True), (101, False), (99, False)]:

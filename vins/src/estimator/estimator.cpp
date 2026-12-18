@@ -151,6 +151,7 @@ struct PhaseClock {
 struct Measurements {
     PhaseClock previous_pub{}, previous_done{}, dequeued{}, imu_ready{}, image{}, printed{},
                solve{}, solved{}, logged{}, shifted{}, refreshed{}, prepared{};
+    SolverTiming timing;
     bool valid = false;
 
     void before_publish(double stamp) {
@@ -709,6 +710,7 @@ void Estimator::processMeasurements()
             const auto previousGuardState = scaleGuard.state();
             const bool initializing = solver_flag == INITIAL;
             if (guardScale() && !guardDepth()) scaleGuard.hold("unsupported_config");
+            phases.timing = {};
             processImage(feature.second, feature.first);
             if (guardScale() && (previousGuardState != scaleGuard.state() ||
                 (initializing && solver_flag == NON_LINEAR && scaleGuard.state() == ScaleGuard::State::Wait)))
@@ -733,7 +735,7 @@ void Estimator::processMeasurements()
             if (solver_flag != NON_LINEAR || !publish)
                 phases.valid = false;
             if (publish) {
-                pubOdometry(*this, header);
+                pubOdometry(*this, header, phases.timing);
                 pubKeyPoses(*this, header);
                 pubCameraPose(*this, header);
                 pubPointCloud(*this, header);
@@ -1029,10 +1031,12 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
             state_trace.predicted = Ps[frame_count];
         }
         phases.solve = PhaseClock::now();
-        TicToc t_solve;
         optimization();
         phases.solved = PhaseClock::now();
-        ROS_INFO("solver costs: %f [ms]", t_solve.toc());
+        // Capture completion here, but do not block publication on ROS logging.
+        const auto now = std::chrono::system_clock::now().time_since_epoch();
+        phases.timing = {std::chrono::duration<double>(now).count(),
+                         phases.solved.since(phases.solve)};
         phases.logged = PhaseClock::now();
 
         const auto post_start = std::chrono::steady_clock::now();
