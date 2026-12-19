@@ -75,6 +75,16 @@ void startupSolve() {
 }
 
 int main() {
+    BenchTurn turn;
+    turn.observe(1., .03); turn.observe(1.005, .03); turn.observe(1.010, .03);
+    turn.observe(1.015, .02); // quiet sample breaks the sequence
+    turn.observe(1.020, .03); turn.observe(1.025, .03);
+    turn.observe(1.100, .03); // gap, count this as a new first sample
+    turn.observe(1.105, .03); turn.observe(1.110, .03);
+    assert(!turn.edge());
+    turn.observe(1.115, .03); turn.observe(1.120, .04);
+    assert(turn.edge() && *turn.edge() == 1.115);
+
     benchStart();
     startupSolve();
     ScaleGuard pending;

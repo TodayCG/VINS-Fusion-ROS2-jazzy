@@ -40,3 +40,24 @@ private:
     double last_ = 0;
     bool quiet_ = false;
 };
+
+// Startup only: qualify the beginning of a deliberate tilt from IMU source
+// time, not the arrival order of the camera and IMU callbacks.
+class BenchTurn {
+public:
+    void observe(double stamp, double rate) {
+        if (edge_) return;
+        if (!std::isfinite(stamp) || !std::isfinite(rate) || rate <= .02) {
+            consecutive_ = 0;
+            return;
+        }
+        if (stamp <= last_ || stamp-last_ > .020) consecutive_ = 0;
+        last_ = stamp;
+        if (++consecutive_ == 4) edge_ = stamp;
+    }
+    std::optional<double> edge() const { return edge_; }
+private:
+    int consecutive_ = 0;
+    double last_ = 0;
+    std::optional<double> edge_;
+};

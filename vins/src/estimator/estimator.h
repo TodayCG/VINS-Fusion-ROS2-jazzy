@@ -25,6 +25,7 @@
 #include "scale_guard.h"
 #include "bench_start.h"
 #include "startup_scale.h"
+#include "depth_history.h"
 #include "feature_manager.h"
 #include "../utility/utility.h"
 #include "../utility/tic_toc.h"
@@ -61,7 +62,7 @@ class Estimator
     void inputFeature(double t, const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &featureFrame);
     void inputImage(double t, const cv::Mat &_img, const cv::Mat &_img1 = cv::Mat());
     void processIMU(double t, double dt, const Vector3d &linear_acceleration, const Vector3d &angular_velocity);
-    void processImage(const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &image, const double header);
+    void processImage(const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &image, const double header, const cv::Mat &gray = {});
     void processMeasurements();
     void changeSensorType(int use_imu, int use_stereo);
 
@@ -188,7 +189,16 @@ class Estimator
 
   private:
     void refineStartupWindow(double header);
+    void trackInput(double t, const cv::Mat &image, const cv::Mat &right);
+    // Startup buffers and detector are protected by mBuf.
+    std::deque<std::pair<double, cv::Mat>> preRoll;
+    BenchTurn benchTurn;
+    std::optional<double> firstSample;
+    bool trackingStarted = false;
+    bool invalidPreRoll = false;
     StartupScale startupScale;
+    DepthHistory history;
+    std::map<double, cv::Mat> historyImages; // protected by mBuf
     BenchStart benchStart; // raw IMU under mBuf, checked by the measurement thread
     bool startAnnounced = false;
     ScaleGuard scaleGuard; // measurement thread, under mProcess

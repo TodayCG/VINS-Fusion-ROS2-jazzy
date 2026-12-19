@@ -71,6 +71,15 @@ bool refineScale()
     return enabled && metricGuard();
 }
 
+bool useDepthHistory()
+{
+    static const bool enabled = [] {
+        const char *v = std::getenv("VINS_DEPTH_HISTORY");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return enabled && refineScale();
+}
+
 // Separate opt-in: rejecting weak initialization pairs can change the
 // estimated scale even after the five-second startup screen succeeds.
 bool guardInitialParallax()
@@ -80,6 +89,15 @@ bool guardInitialParallax()
         return v && std::strcmp(v, "1") == 0;
     }();
     return enabled && guardScale() && guardDepth();
+}
+
+bool motionStart()
+{
+    static const bool enabled = [] {
+        const char *v = std::getenv("VINS_MOTION_START");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return enabled && useDepthHistory() && guardInitialParallax() && MULTIPLE_THREAD && USE_IMU && !STEREO;
 }
 
 // Match StateTrace's lower median and DepthTrace's retained IDs, even with
@@ -420,7 +438,13 @@ void Estimator::clearState()
     }
     mBuf.lock();
     startupScale = StartupScale{};
+    history = DepthHistory{};
+    historyImages.clear();
     benchStart = BenchStart{};
+    preRoll.clear();
+    firstSample.reset();
+    benchTurn = BenchTurn{};
+    trackingStarted = invalidPreRoll = false;
     startAnnounced = false;
     while(!accBuf.empty())
         accBuf.pop();
@@ -555,6 +579,49 @@ void Estimator::changeSensorType(int use_imu, int use_stereo)
 
 void Estimator::inputImage(double t, const cv::Mat &_img, const cv::Mat &_img1)
 {
+    if (motionStart()) {
+        std::unique_lock<std::mutex> lock(mBuf);
+        if (invalidPreRoll) return;
+        if (!trackingStarted) {
+            if (!std::isfinite(t) || (!preRoll.empty() &&
+                (t <= preRoll.back().first || t - preRoll.back().first > .2))) {
+                invalidPreRoll = true;
+                std::fprintf(stderr,"VINS_PREROLL state=INVALID reason=image_time\n");
+                return;
+            }
+            preRoll.emplace_back(t, _img.clone());
+            if (!firstSample && preRoll.size() == 2) {
+                firstSample = t + td;
+                std::fprintf(stderr,"VINS_STARTUP state=KEEP_STILL stamp=%.9f\n",t);
+            }
+            while (preRoll.size() > 64 || t-preRoll.front().first > 1.5) preRoll.pop_front();
+            const auto edge = benchTurn.edge();
+            if (!edge || t+td < *edge) return;
+            const double start = *edge - 1.;
+            if (preRoll.front().first+td > start || accBuf.empty() || accBuf.front().first > start) {
+                invalidPreRoll = true;
+                std::fprintf(stderr,"VINS_PREROLL state=INVALID reason=missing_history\n");
+                return;
+            }
+            while (preRoll.front().first+td < start) preRoll.pop_front();
+            // Discard only the unused prefix. Retain the previous IMU sample.
+            while (accBuf.size() > 1 && accBuf.front().first < start-.02) {
+                accBuf.pop(); gyrBuf.pop();
+            }
+            auto frames = std::move(preRoll);
+            trackingStarted = true;
+            lock.unlock();
+            std::fprintf(stderr,"VINS_PREROLL state=START trigger=%.9f first=%.9f count=%zu\n",
+                         *edge,frames.front().first,frames.size());
+            for (const auto &frame : frames) trackInput(frame.first,frame.second,cv::Mat());
+            return;
+        }
+    }
+    trackInput(t,_img,_img1);
+}
+
+void Estimator::trackInput(double t, const cv::Mat &_img, const cv::Mat &_img1)
+{
     inputImageCnt++;
     map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> featureFrame;
     TicToc featureTrackerTime;
@@ -577,6 +644,10 @@ void Estimator::inputImage(double t, const cv::Mat &_img, const cv::Mat &_img1)
         {
             mBuf.lock();
             featureBuf.push(make_pair(t, featureFrame));
+            if (useDepthHistory()) {
+                historyImages[t] = _img.clone();
+                while (historyImages.size() > 8) historyImages.erase(historyImages.begin());
+            }
             mBuf.unlock();
         }
     }
@@ -595,8 +666,29 @@ void Estimator::inputImage(double t, const cv::Mat &_img, const cv::Mat &_img1)
 void Estimator::inputIMU(double t, const Vector3d &linearAcceleration, const Vector3d &angularVelocity)
 {
     mBuf.lock();
+    if (motionStart() && !trackingStarted && firstSample && !invalidPreRoll &&
+        (!std::isfinite(t) || !linearAcceleration.allFinite() || !angularVelocity.allFinite() ||
+         (!accBuf.empty() && (t <= accBuf.back().first || t-accBuf.back().first > .020)))) {
+        invalidPreRoll = true;
+        std::fprintf(stderr,"VINS_PREROLL state=INVALID reason=imu_input\n");
+    }
     accBuf.push(make_pair(t, linearAcceleration));
     gyrBuf.push(make_pair(t, angularVelocity));
+    if (motionStart() && !trackingStarted) {
+        while (accBuf.size()>1024 || t-accBuf.front().first>2.) {
+            accBuf.pop(); gyrBuf.pop();
+        }
+        if (firstSample && t > *firstSample && !invalidPreRoll) {
+            if (!benchStart.quiet()) {
+                const auto &a=linearAcceleration; const auto &w=angularVelocity;
+                benchStart.observe(t,{a.x(),a.y(),a.z()},{w.x(),w.y(),w.z()},G.norm());
+                if (benchStart.quiet()) {
+                    std::fprintf(stderr,"VINS_STARTUP state=MOVE stamp=%.9f\n",t);
+                    startAnnounced = true;
+                }
+            } else benchTurn.observe(t,angularVelocity.norm());
+        }
+    }
     //printf("input imu with time %f \n", t);
     mBuf.unlock();
 
@@ -760,6 +852,12 @@ void Estimator::processMeasurements()
                 // cout << "2-2)" << endl;
             }
 
+            cv::Mat gray;
+            auto frame = historyImages.find(feature.first);
+            if (frame != historyImages.end()) {
+                gray = frame->second;
+                historyImages.erase(historyImages.begin(), std::next(frame));
+            }
             featureBuf.pop();
             mBuf.unlock();
 
@@ -788,7 +886,7 @@ void Estimator::processMeasurements()
             const bool initializing = solver_flag == INITIAL;
             if (guardScale() && !guardDepth()) scaleGuard.hold("unsupported_config");
             phases.timing = {};
-            processImage(feature.second, feature.first);
+            processImage(feature.second, feature.first, gray);
             if (guardScale() && (previousGuardState != scaleGuard.state() ||
                 (initializing && solver_flag == NON_LINEAR && scaleGuard.state() == ScaleGuard::State::Wait)))
                 std::fprintf(stderr, "VINS_SCALE stamp=%.9f state=%s reason=%s\n",
@@ -909,11 +1007,11 @@ void Estimator::processIMU(double t, double dt, const Vector3d &linear_accelerat
     gyr_0 = angular_velocity; 
 }
 
-void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &image, const double header)
+void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &image, const double header, const cv::Mat &gray)
 {
 
 
-    if (metricGuard() && solver_flag == INITIAL && frame_count == 0)
+    if (metricGuard() && !motionStart() && solver_flag == INITIAL && frame_count == 0)
         std::fprintf(stderr, "VINS_STARTUP state=KEEP_STILL stamp=%.9f\n", header);
     phases.image = PhaseClock::now();
     // The pose log already includes this image stamp.
@@ -1104,6 +1202,9 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                 }
             }
         }
+        history.estimates.clear();
+        if (useDepthHistory() && scaleGuard.ready() && !gray.empty())
+            history.recover(*this, gray, header);
         if (log_depth) depth_trace.snapshot(f_manager, &DepthTrace::Track::triangulated);
 
         // optimization
@@ -1124,8 +1225,17 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
 
         set<int> removeIndex;
         outliersRejection(removeIndex);
+        if (useDepthHistory() && scaleGuard.state() != ScaleGuard::State::Hold && !gray.empty())
+            history.record(*this, gray, header, removeIndex);
+        if (useDepthHistory() && scaleGuard.state()==ScaleGuard::State::Wait)
+            startupScale.revise(Headers,Ps,Rs,frame_count+1,tic[0]);
+        const bool waitingForMotion = startupScale.waiting();
         const bool calibrate = refineScale() && scaleGuard.state() == ScaleGuard::State::Wait &&
-            startupScale.sample(header, Ps[frame_count], Rs[frame_count], tic[0]);
+            startupScale.sample(header, Ps[frame_count], Rs[frame_count], tic[0],
+                                useDepthHistory() ? &Ps[frame_count-1] : nullptr,
+                                useDepthHistory() ? &Rs[frame_count-1] : nullptr);
+        if (!waitingForMotion && startupScale.waiting())
+            std::fprintf(stderr, "VINS_STARTUP state=MORE_MOTION stamp=%.9f\n", header);
         if (state_trace.enabled && USE_IMU && frame_count == WINDOW_SIZE)
             state_trace.capture(header, marginalization_flag == MARGIN_OLD,
                 header - Headers[0], f_manager, removeIndex.size(), Ps[frame_count],
@@ -1191,6 +1301,7 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
 void Estimator::refineStartupWindow(double header)
 {
     const auto fit = startupScale.fit();
+    std::fprintf(stderr, "VINS_WINDOW start=%.9f decision=%.9f\n", startupScale.windowStart(), header);
     std::fprintf(stderr, "VINS_REFINE stamp=%.9f ratio=%.8f corr=%.6f rms=%.6f scatter=%.6f action=%s\n",
                  header, fit.factor, fit.correlation, fit.rms, fit.scatter,
                  !fit.factor ? "hold" : fit.needsUpdate() ? "adjust" : "keep");
@@ -1717,11 +1828,19 @@ void Estimator::optimization()
     vector2double();
 
     ceres::Problem problem;
-    ceres::LossFunction *loss_function;
-    //loss_function = NULL;
-    loss_function = new ceres::HuberLoss(1.0);
-    //loss_function = new ceres::CauchyLoss(1.0 / FOCAL_LENGTH);
-    //ceres::LossFunction* loss_function = new ceres::HuberLoss(1.0);
+    ceres::LossFunction *loss_function = nullptr;
+    // Projection sensitivity to translation grows as 1/depth. Cap the
+    // leverage of close, potentially noisy landmarks in the online solve.
+    // Reuse exactly the same weights when marginalizing this solve.
+    std::map<int,ceres::LossFunction *> nearLosses;
+    auto visualLoss = [&](const FeaturePerId &f) -> ceres::LossFunction * {
+        if (motionStart() && scaleGuard.ready()) {
+            auto found = nearLosses.find(f.feature_id);
+            if (found != nearLosses.end()) return found->second;
+        }
+        if (!loss_function) loss_function = new ceres::HuberLoss(1.);
+        return loss_function;
+    };
     for (int i = 0; i < frame_count + 1; i++)
     {
         ceres::LocalParameterization *local_parameterization = new PoseLocalParameterization();
@@ -1787,6 +1906,11 @@ void Estimator::optimization()
             continue;
  
         ++feature_index;
+        if (motionStart() && scaleGuard.ready() && it_per_id.estimated_depth < .5) {
+            const double weight = std::max(.1,it_per_id.estimated_depth) / .5;
+            nearLosses[it_per_id.feature_id] = new ceres::ScaledLoss(
+                new ceres::HuberLoss(1.), weight*weight, ceres::TAKE_OWNERSHIP);
+        }
 
         int imu_i = it_per_id.start_frame, imu_j = imu_i - 1;
         
@@ -1800,7 +1924,7 @@ void Estimator::optimization()
                 Vector3d pts_j = it_per_frame.point;
                 ProjectionTwoFrameOneCamFactor *f_td = new ProjectionTwoFrameOneCamFactor(pts_i, pts_j, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocity,
                                                                  it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td);
-                problem.AddResidualBlock(f_td, loss_function, para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Feature[feature_index], para_Td[0]);
+                problem.AddResidualBlock(f_td, visualLoss(it_per_id), para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Feature[feature_index], para_Td[0]);
             }
 
             if(STEREO && it_per_frame.is_stereo)
@@ -1810,19 +1934,22 @@ void Estimator::optimization()
                 {
                     ProjectionTwoFrameTwoCamFactor *f = new ProjectionTwoFrameTwoCamFactor(pts_i, pts_j_right, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocityRight,
                                                                  it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td);
-                    problem.AddResidualBlock(f, loss_function, para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]);
+                    problem.AddResidualBlock(f, visualLoss(it_per_id), para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]);
                 }
                 else
                 {
                     ProjectionOneFrameTwoCamFactor *f = new ProjectionOneFrameTwoCamFactor(pts_i, pts_j_right, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocityRight,
                                                                  it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td);
-                    problem.AddResidualBlock(f, loss_function, para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]);
+                    problem.AddResidualBlock(f, visualLoss(it_per_id), para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]);
                 }
                
             }
             f_m_cnt++;
         }
         if (hold_weak && weakBearingChange(it_per_id, Rs, ric[0])) {
+            if (guarded && it_per_id.solve_flag == 0 &&
+                history.constrain(problem, it_per_id.feature_id, para_Feature[feature_index]))
+                continue;
             problem.SetParameterBlockConstant(para_Feature[feature_index]);
             if (guarded && it_per_id.solve_flag == 0)
                 held_seeds.push_back(&it_per_id);
@@ -1900,6 +2027,7 @@ void Estimator::optimization()
     double2vector();
     if (guarded) {
         for (auto *seed : held_seeds) seed->solve_flag = 0;
+        if (!history.estimates.empty()) history.validate(*this);
         for (auto &track : f_manager.feature) {
             if (track.feature_per_frame.size() >= 4 && !usableDepth(track.estimated_depth))
                 track.solve_flag = 2;
@@ -1969,7 +2097,7 @@ void Estimator::optimization()
                         Vector3d pts_j = it_per_frame.point;
                         ProjectionTwoFrameOneCamFactor *f_td = new ProjectionTwoFrameOneCamFactor(pts_i, pts_j, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocity,
                                                                           it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td);
-                        ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(f_td, loss_function,
+                        ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(f_td, visualLoss(it_per_id),
                                                                                         vector<double *>{para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Feature[feature_index], para_Td[0]},
                                                                                         vector<int>{0, 3});
                         marginalization_info->addResidualBlockInfo(residual_block_info);
@@ -1981,7 +2109,7 @@ void Estimator::optimization()
                         {
                             ProjectionTwoFrameTwoCamFactor *f = new ProjectionTwoFrameTwoCamFactor(pts_i, pts_j_right, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocityRight,
                                                                           it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td);
-                            ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(f, loss_function,
+                            ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(f, visualLoss(it_per_id),
                                                                                            vector<double *>{para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]},
                                                                                            vector<int>{0, 4});
                             marginalization_info->addResidualBlockInfo(residual_block_info);
@@ -1990,7 +2118,7 @@ void Estimator::optimization()
                         {
                             ProjectionOneFrameTwoCamFactor *f = new ProjectionOneFrameTwoCamFactor(pts_i, pts_j_right, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocityRight,
                                                                           it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td);
-                            ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(f, loss_function,
+                            ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(f, visualLoss(it_per_id),
                                                                                            vector<double *>{para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]},
                                                                                            vector<int>{2});
                             marginalization_info->addResidualBlockInfo(residual_block_info);

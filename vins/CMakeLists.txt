@@ -40,6 +40,7 @@ add_library(vins_lib
     src/estimator/parameters.cpp
     src/estimator/estimator.cpp
     src/estimator/feature_manager.cpp
+    src/estimator/depth_history.cpp
     src/factor/pose_local_parameterization.cpp
     src/factor/projectionTwoFrameOneCamFactor.cpp
     src/factor/projectionTwoFrameTwoCamFactor.cpp
@@ -60,6 +61,10 @@ ament_target_dependencies(vins_lib rclcpp rcpputils std_msgs visualization_msgs 
 add_executable(vins_node src/rosNodeTest.cpp)
 ament_target_dependencies(vins_node rclcpp rcpputils std_msgs visualization_msgs geometry_msgs nav_msgs tf2 tf2_ros cv_bridge camera_models image_transport)
 target_link_libraries(vins_node vins_lib) 
+
+# Optional, synthetic geometry only. Not built or installed by default.
+add_executable(test_depth_history EXCLUDE_FROM_ALL ../jetson/test_depth_history.cpp)
+target_link_libraries(test_depth_history vins_lib)
 
 add_executable(kitti_odom_test src/KITTIOdomTest.cpp)
 ament_target_dependencies(kitti_odom_test rclcpp rcpputils std_msgs visualization_msgs geometry_msgs nav_msgs tf2 tf2_ros cv_bridge camera_models image_transport)
